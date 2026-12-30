@@ -1,4 +1,4 @@
-"""Non-injecting receiver for the existing CLI TabletHandler contract."""
+"""Non-injecting implementation of the platform-neutral InputBackend contract."""
 from __future__ import annotations
 
 import threading
@@ -14,7 +14,7 @@ class Call:
 
 
 class RecordingBackend:
-    def __init__(self, width=1920, height=1080, delay=0):
+    def __init__(self, width: float = 1920, height: float = 1080, delay: float = 0):
         self.screen_width = width
         self.screen_height = height
         self.delay = delay
@@ -39,22 +39,24 @@ class RecordingBackend:
                 raise AssertionError(f'Expected {count} calls, got {self._calls!r}')
             return tuple(self._calls)
 
-    def move(self, x, y, pressure, tilt_x, tilt_y, eraser):
+    def move(self, x: float, y: float, pressure: float,
+                 tilt_x: float, tilt_y: float, eraser: bool) -> None:
         self._record('move', x, y, pressure, tilt_x, tilt_y, eraser)
 
-    def pen_down(self, x, y, pressure, tilt_x, tilt_y, eraser):
+    def pen_down(self, x: float, y: float, pressure: float,
+                 tilt_x: float, tilt_y: float, eraser: bool) -> None:
         self._record('pen_down', x, y, pressure, tilt_x, tilt_y, eraser)
 
-    def pen_up(self, x, y):
+    def pen_up(self, x: float, y: float) -> None:
         self._record('pen_up', x, y)
 
-    def pen_leave(self, x, y):
+    def pen_leave(self, x: float, y: float) -> None:
         self._record('pen_leave', x, y)
 
-    def button_down(self, x, y):
+    def button_down(self, x: float, y: float) -> None:
         self._record('button_down', x, y)
 
-    def button_up(self, x, y):
+    def button_up(self, x: float, y: float) -> None:
         self._record('button_up', x, y)
 
     def send_shortcut(self, action):

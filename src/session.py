@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import queue
 import threading
+from collections.abc import Callable
+
+from .input_backend import InputBackend
 
 
 class TabletSession:
@@ -12,7 +15,7 @@ class TabletSession:
     Neither performs cleanup. The dispatcher owns the handler until joined.
     """
 
-    def __init__(self, config, connector, backend_factory, handler_factory,
+    def __init__(self, config, connector, backend_factory: Callable[[], InputBackend], handler_factory,
                  setup, restore, clear_screen=False, *, heartbeat=None, heartbeat_interval=5,
                  reference_factory=None):
         self.config = config
