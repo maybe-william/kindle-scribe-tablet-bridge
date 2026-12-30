@@ -180,6 +180,125 @@ class ReferenceWorkerTests(unittest.TestCase):
             worker.close()
         self.assertEqual(transport.clear.call_count, 2)
 
+    def test_continuous_default_publishes_during_contact_at_half_second_cadence(self):
+        handler, _ = handler_for(config_for())
+        handler.on_control(ControlCode.CTRL_ROTATION, 0)
+        handler.on_pen(PenFrame(in_range=True, touching=True, pressure=100))
+        transport = Mock()
+        captures, publishes = [], []
+
+        def capture():
+            captures.append(time.monotonic())
+            return Image.new("L", (1920, 1080), len(captures) * 17), 1920, 1080
+
+        def publish(payload):
+            publishes.append(time.monotonic())
+
+        transport.publish.side_effect = publish
+        worker = ReferenceScreen(transport, handler.reference_calibration, capture,
+                                 pen_state=handler.reference_pen_state,
+                                 wake_event=handler.reference_wake_event())
+        with self.assertLogs("src.reference_screen", level="INFO") as logs:
+            worker.start()
+            try:
+                worker.request(True)
+                self.wait_for(lambda: len(publishes) >= 3)
+                self.assertTrue(handler.reference_pen_state().touching)
+                self.assertEqual(handler.reference_pen_state().lift_count, 0)
+                for i in (1, 2):
+                    self.assertGreaterEqual(publishes[i] - publishes[i-1], .49)
+                    self.assertLess(publishes[i] - publishes[i-1], .85)
+                    self.assertGreaterEqual(captures[i] - captures[i-1], .49)
+                self.assertEqual(worker.status(), ("active", ""))
+            finally:
+                worker.close()
+        self.assertTrue(any("published trigger=continuous" in line
+                            and "capture+gray=" in line and "encode=" in line
+                            and "upload=" in line and "capture_to_ack=" in line
+                            for line in logs.output))
+
+    def test_continuous_slow_upload_skips_old_frames_without_extra_cooldown(self):
+        handler, _ = handler_for(config_for())
+        handler.on_control(ControlCode.CTRL_ROTATION, 0)
+        entered, release, fifth_capture, release_capture = (
+            threading.Event() for _ in range(4))
+        transport = Mock()
+        captures, publishes = [], []
+
+        def capture():
+            captures.append(len(captures) + 1)
+            if captures[-1] == 5:
+                fifth_capture.set()
+                if not release_capture.wait(3):
+                    raise TimeoutError("test capture was not released")
+            return Image.new("L", (1920, 1080), captures[-1] * 17), 1920, 1080
+
+        def publish(payload):
+            publishes.append((time.monotonic(), payload.split(b"\n", 1)[1][0]))
+            if len(publishes) == 1:
+                entered.set()
+                if not release.wait(3):
+                    raise TimeoutError("test upload was not released")
+
+        transport.publish.side_effect = publish
+        worker = ReferenceScreen(transport, handler.reference_calibration, capture,
+                                 wake_event=handler.reference_wake_event())
+        with patch("src.reference_screen.CACHE_INTERVAL", .3):
+            worker.start()
+            try:
+                worker.request(True)
+                self.assertTrue(entered.wait(3))
+                # Four completed frames, one capture paused, one SSH upload.
+                self.assertTrue(fifth_capture.wait(3))
+                self.assertEqual([value for _, value in publishes], [17])
+                at_release = time.monotonic()
+                release.set()
+                self.wait_for(lambda: len(publishes) >= 2)
+                # Skip frames 2 and 3; send frame 4 as soon as SSH is free.
+                self.assertEqual(publishes[1][1], 68)
+                self.assertLess(publishes[1][0] - at_release, .25)
+                worker.request(False)
+                release_capture.set()
+                self.wait_for(lambda: worker.status()[0] == "idle")
+                self.assertEqual(len(publishes), 2)
+                transport.clear.assert_called_once()
+            finally:
+                release.set()
+                release_capture.set()
+                worker.close()
+
+    def test_continuous_slow_capture_does_not_add_another_interval(self):
+        handler, _ = handler_for(config_for())
+        handler.on_control(ControlCode.CTRL_ROTATION, 0)
+        first_capture, release, second_capture = (threading.Event() for _ in range(3))
+        captures = []
+
+        def capture():
+            captures.append(time.monotonic())
+            if len(captures) == 1:
+                first_capture.set()
+                if not release.wait(3):
+                    raise TimeoutError("test capture was not released")
+            else:
+                second_capture.set()
+            return Image.new("L", (1920, 1080), 0), 1920, 1080
+
+        worker = ReferenceScreen(Mock(), handler.reference_calibration, capture,
+                                 wake_event=handler.reference_wake_event())
+        with patch("src.reference_screen.CACHE_INTERVAL", .3):
+            worker.start()
+            try:
+                worker.request(True)
+                self.assertTrue(first_capture.wait(3))
+                time.sleep(.4)
+                released = time.monotonic()
+                release.set()
+                self.assertTrue(second_capture.wait(3))
+                self.assertLess(captures[1] - released, .25)
+            finally:
+                release.set()
+                worker.close()
+
     def test_lifts_coalesce_and_refresh_is_capped_even_when_idle_timer_due(self):
         handler, _ = handler_for(config_for())
         handler.on_control(ControlCode.CTRL_ROTATION, 0)
@@ -196,7 +315,7 @@ class ReferenceWorkerTests(unittest.TestCase):
         transport.publish.side_effect = lambda _: published.append(time.monotonic())
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
-                                 wake_event=handler.reference_wake_event())
+                                 wake_event=handler.reference_wake_event(), continuous=False)
         with patch("src.reference_screen.INTERVAL", 1.2):
             handler.on_pen(down)
             worker.start()
@@ -245,7 +364,7 @@ class ReferenceWorkerTests(unittest.TestCase):
             transport, handler.reference_calibration,
             lambda: (Image.new("L", (1920, 1080), color[0]), 1920, 1080),
             pen_state=handler.reference_pen_state,
-            wake_event=handler.reference_wake_event())
+            wake_event=handler.reference_wake_event(), continuous=False)
         # A 30-second fallback polling period makes a missing direct wake fail.
         with patch("src.reference_screen.PEN_STATE_POLL", 30), \
                 self.assertLogs("src", level="INFO") as logs:
@@ -273,7 +392,7 @@ class ReferenceWorkerTests(unittest.TestCase):
             transport, handler.reference_calibration,
             lambda: (Image.new("L", (1920, 1080), color[0]), 1920, 1080),
             pen_state=handler.reference_pen_state,
-            wake_event=handler.reference_wake_event())
+            wake_event=handler.reference_wake_event(), continuous=False)
         with patch.multiple("src.reference_screen",
                             CACHE_INTERVAL=.20, MIN_REFRESH_INTERVAL=.10,
                             PEN_LIFT_DELAY=.05), \
@@ -302,7 +421,7 @@ class ReferenceWorkerTests(unittest.TestCase):
         capture = Mock(side_effect=lambda: (Image.new("L", (1920, 1080)), 1920, 1080))
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
-                                 wake_event=handler.reference_wake_event())
+                                 wake_event=handler.reference_wake_event(), continuous=False)
         with patch.multiple("src.reference_screen",
                             CACHE_INTERVAL=.1, MIN_REFRESH_INTERVAL=.1,
                             PEN_LIFT_DELAY=.02), \
@@ -333,7 +452,7 @@ class ReferenceWorkerTests(unittest.TestCase):
         capture = Mock(side_effect=lambda: (Image.new("L", (1920, 1080)), 1920, 1080))
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
-                                 wake_event=handler.reference_wake_event())
+                                 wake_event=handler.reference_wake_event(), continuous=False)
         with patch("src.reference_screen.CACHE_INTERVAL", .1):
             worker.start()
             try:
@@ -363,7 +482,7 @@ class ReferenceWorkerTests(unittest.TestCase):
 
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
-                                 wake_event=handler.reference_wake_event())
+                                 wake_event=handler.reference_wake_event(), continuous=False)
         worker.start()
         try:
             worker.request(True)
@@ -375,7 +494,7 @@ class ReferenceWorkerTests(unittest.TestCase):
         finally:
             worker.close()
 
-    def test_idle_refresh_and_duplicate_images(self):
+    def test_continuous_idle_refresh_skips_duplicate_images(self):
         handler, _ = handler_for(config_for())
         handler.on_control(ControlCode.CTRL_ROTATION, 0)
         transport = Mock()
@@ -385,8 +504,7 @@ class ReferenceWorkerTests(unittest.TestCase):
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
                                  wake_event=handler.reference_wake_event())
-        with patch.multiple("src.reference_screen", INTERVAL=.25,
-                            MIN_REFRESH_INTERVAL=.1, PEN_STATE_POLL=.01):
+        with patch("src.reference_screen.CACHE_INTERVAL", .1):
             worker.start()
             try:
                 worker.request(True)
@@ -416,7 +534,7 @@ class ReferenceWorkerTests(unittest.TestCase):
 
         worker = ReferenceScreen(transport, handler.reference_calibration, capture,
                                  pen_state=handler.reference_pen_state,
-                                 wake_event=handler.reference_wake_event())
+                                 wake_event=handler.reference_wake_event(), continuous=False)
         with patch.multiple("src.reference_screen",
                             MIN_REFRESH_INTERVAL=.15, PEN_LIFT_DELAY=.05,
                             PEN_STATE_POLL=.01):

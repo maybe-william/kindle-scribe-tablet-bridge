@@ -30,8 +30,8 @@ def eventually(predicate, timeout=5):
 def pipeline(angle=0, *, ready=True, capture=None):
     backend=RecordingBackend(width=640,height=480)
     def local_capture():
-        # A synthetic desktop changes only after a pen-up has been delivered.
-        count=sum(c.name=="pen_up" for c in backend.calls)
+        # A synthetic desktop changes as contact motion and pen-up are delivered.
+        count=sum(c.name in ("move","pen_up") for c in backend.calls)
         return Image.new("L",(640,480),min(255,17*count)),640,480
     with KindleStub(koreader_angle=angle,screen_ready=ready) as stub, tempfile.TemporaryDirectory() as d:
         p=Path(d)/"known_hosts"
@@ -48,7 +48,7 @@ def pipeline(angle=0, *, ready=True, capture=None):
 
 
 class PipelineTests(unittest.TestCase):
-    def test_whole_stroke_rotated_capture_pen_lift_then_restore(self):
+    def test_whole_stroke_rotated_capture_during_contact_then_restore(self):
         with pipeline(270) as (stub,s,r):
             self.assertTrue(s.start())
             stub.wait_for_stream()
@@ -62,14 +62,16 @@ class PipelineTests(unittest.TestCase):
             stroke=list(d.stroke(steps=3))
             stub.send(b"".join(stroke[:-2]),chunk_sizes=(1,7,19))
             r.wait_for_count(5)
-            self.assertEqual(stub.screen_snapshot()[2],1)
+            # The pen is still touching; do not wait for the final pen-up.
+            eventually(lambda:stub.screen_snapshot()[2]==2)
+            self.assertNotEqual(stub.screen_snapshot()[1],first)
             start=time.monotonic()
             stub.send(b"".join(stroke[-2:]))
             calls=r.wait_for_count(7)
             self.assertEqual([c.name for c in calls],["move","pen_down","move","move","move","pen_up","pen_leave"])
             self.assertAlmostEqual(calls[1].args[2],(400/4095)**.7)
             self.assertAlmostEqual(calls[2].args[3],17/90)
-            eventually(lambda:stub.screen_snapshot()[2]==2,timeout=4)
+            eventually(lambda:stub.screen_snapshot()[2]==3,timeout=4)
             self.assertLess(time.monotonic()-start,5)
             self.assertNotEqual(stub.screen_snapshot()[1],first)
             s.close()

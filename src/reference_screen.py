@@ -17,9 +17,9 @@ from .koreader_screen import ACK_PATH, FRAME_PREFIX, log_mirror_telemetry
 from .macos_permissions import require_screen_recording
 
 log = logging.getLogger(__name__)
-INTERVAL = 5.0  # Idle fallback, not a drawing-time refresh.
-MIN_REFRESH_INTERVAL = 1.0  # Minimum gap between network publications.
-CACHE_INTERVAL = 0.5  # Local capture cadence; never creates a network queue.
+INTERVAL = 5.0  # Idle fallback in the optional pen-lift mode.
+MIN_REFRESH_INTERVAL = 1.0  # Pen-lift mode only.
+CACHE_INTERVAL = 0.5  # Continuous capture and publication cadence.
 CACHE_JOIN_TIMEOUT = 8.0
 PEN_LIFT_DELAY = 0.25
 LIFT_CAPTURE_ATTEMPTS = 3  # Distinct eligible cached frames, not repeat uploads.
@@ -191,6 +191,7 @@ class FrameTransport:
 class CachedFrame:
     calibration: object
     started_at: float
+    captured_at: float
     ready_at: float
     payload: bytes
     digest: bytes
@@ -244,6 +245,7 @@ class LatestFrameCache:
                     continue
                 started = time.monotonic()
                 image, w, h = self._capture()
+                captured = time.monotonic()
                 try:
                     payload = encode_frame(image, w, h, c)
                 finally:
@@ -256,7 +258,7 @@ class LatestFrameCache:
                 # Rotation can change while a screenshot is being prepared.
                 # Never publish a cache entry for the old drawable rectangle.
                 if c == self._calibration():
-                    frame = CachedFrame(c, started, ready, payload, digest)
+                    frame = CachedFrame(c, started, captured, ready, payload, digest)
                     with self._lock:
                         if self._stop.is_set():
                             return
@@ -266,13 +268,9 @@ class LatestFrameCache:
                 # Release the producer's working bytes; only the current slot
                 # and an optional in-flight uploader may retain a frame.
                 del payload
-                elapsed = ready - started
-                delay = CACHE_INTERVAL - elapsed
-                if delay <= 0:
-                    # A slow capture missed its tick; don't immediately chain
-                    # expensive captures under load.
-                    delay = CACHE_INTERVAL
-                self._stop.wait(delay)
+                # Start-to-start cadence. If a capture overruns, sample the
+                # desktop again now; never replay missed capture ticks.
+                self._stop.wait(max(0.0, CACHE_INTERVAL - (time.monotonic() - started)))
         except Exception as exc:
             if not self._stop.is_set() and self._enabled():
                 with self._lock:
@@ -283,10 +281,11 @@ class LatestFrameCache:
 class ReferenceScreen:
     """Session-owned worker. GUI only requests state changes, never performs I/O."""
     def __init__(self, transport, calibration, capture=capture_primary, *,
-                 pen_state=None, wake_event=None):
+                 pen_state=None, wake_event=None, continuous=True):
         self._transport = transport
         self._calibration = calibration
         self._capture = capture
+        self._continuous = continuous
         self._pen_state = pen_state if pen_state is not None else ReferencePenState
         self._direct_wake = wake_event is not None
         self._wake = wake_event if self._direct_wake else threading.Event()
@@ -341,10 +340,14 @@ class ReferenceScreen:
                                      self._enabled, self._wake)
             try:
                 if self._enabled():
-                    log.info("Mirror: pen-lift mode (%s), %.2fs local cache, "
-                             "%.2fs settling, %.1fs upload limit, %.1fs idle fallback",
-                             "direct signal" if self._direct_wake else "polling",
-                             CACHE_INTERVAL, PEN_LIFT_DELAY, MIN_REFRESH_INTERVAL, INTERVAL)
+                    if self._continuous:
+                        log.info("Mirror: continuous %.2fs cadence, latest changed frame only",
+                                 CACHE_INTERVAL)
+                    else:
+                        log.info("Mirror: pen-lift mode (%s), %.2fs local cache, "
+                                 "%.2fs settling, %.1fs upload limit, %.1fs idle fallback",
+                                 "direct signal" if self._direct_wake else "polling",
+                                 CACHE_INTERVAL, PEN_LIFT_DELAY, MIN_REFRESH_INTERVAL, INTERVAL)
                     cache.start()
                 while self._enabled():
                     # Clear before reading the snapshots: any change after this
@@ -355,11 +358,11 @@ class ReferenceScreen:
                         break
                     now = time.monotonic()
                     c = self._calibration()
-                    pen = self._pen_state()
+                    pen = None if self._continuous else self._pen_state()
                     frame, capture_error = cache.snapshot()
                     if capture_error is not None:
                         raise capture_error
-                    if seen_lift != pen.lift_count:
+                    if pen is not None and seen_lift != pen.lift_count:
                         seen_lift = pen.lift_count
                         unchanged_lift_attempts = 0
 
@@ -370,6 +373,12 @@ class ReferenceScreen:
                         if now >= rotation_deadline:
                             raise RuntimeError("No initial KOReader rotation; install the rotation patch and reconnect.")
                         deadline = rotation_deadline
+                    elif self._continuous:
+                        # Capture completion wakes us, even during contact.
+                        # No settling delay, idle timer, or pending lift.
+                        reason = "continuous"
+                        settled_at = 0.0
+                        deadline = next_allowed
                     elif pen.touching:
                         deadline = None  # Wait for contact to end, or cancellation.
                     else:
@@ -392,15 +401,15 @@ class ReferenceScreen:
                             deadline = max(settled_at, next_allowed)
 
                     if reason is not None and now >= deadline:
-                        # Do not send a screenshot acquired before the final
-                        # stroke could render, even if that is the newest slot.
+                        # Only consider new cache entries for the current
+                        # mapping (and after settling in pen-lift mode).
                         # A later cache completion wakes us automatically.
                         if (frame is None or frame.calibration != c
                                 or frame.started_at < settled_at
                                 or frame.started_at <= last_checked_at):
                             deadline = None
                         elif (not self._enabled() or c != self._calibration()
-                              or pen != self._pen_state()):
+                              or (pen is not None and pen != self._pen_state())):
                             # A concurrent edge or rotation changed eligibility.
                             # Re-read the state and latest frame, not a queued job.
                             del frame
@@ -418,24 +427,34 @@ class ReferenceScreen:
                             else:
                                 if frame.digest != previous_digest:
                                     started = time.monotonic()
-                                    log.debug("Mirror: send trigger=%s lift=%d "
-                                              "cache_age=%.2fs", reason, pen.lift_count,
-                                              started - frame.ready_at)
+                                    # The cap measures START to START in continuous
+                                    # mode. Slow SSH uploads do not earn extra
+                                    # cooldown, nor create a queue of old images.
                                     try:
                                         self._transport.publish(frame.payload)
                                     finally:
-                                        next_allowed = time.monotonic() + MIN_REFRESH_INTERVAL
-                                    log.info("Mirror: published trigger=%s lift=%d "
-                                             "(upload %.2fs, cache age %.2fs)",
-                                             reason, pen.lift_count,
-                                             time.monotonic() - started,
-                                             started - frame.ready_at)
+                                        next_allowed = (started + CACHE_INTERVAL if self._continuous
+                                                        else time.monotonic() + MIN_REFRESH_INTERVAL)
+                                    finished = time.monotonic()
+                                    trigger = reason if pen is None else f"{reason} lift={pen.lift_count}"
+                                    log.info("Mirror: published trigger=%s serial=%s bytes=%d "
+                                             "capture+gray=%.1fms encode=%.1fms cache_age=%.1fms "
+                                             "upload=%.1fms capture_to_ack=%.1fms",
+                                             trigger, frame.payload[:32].decode("ascii"),
+                                             len(frame.payload),
+                                             (frame.captured_at - frame.started_at) * 1000,
+                                             (frame.ready_at - frame.captured_at) * 1000,
+                                             (started - frame.ready_at) * 1000,
+                                             (finished - started) * 1000,
+                                             (finished - frame.started_at) * 1000)
                                 else:
-                                    log.debug("Mirror: unchanged trigger=%s lift=%d; "
-                                              "idle fallback resumed", reason, pen.lift_count)
-                                previous, consumed_lift = c, pen.lift_count
+                                    log.debug("Mirror: unchanged trigger=%s; no upload", reason)
+                                previous = c
+                                if pen is not None:
+                                    consumed_lift = pen.lift_count
                                 previous_digest = frame.digest
-                                idle_due = time.monotonic() + INTERVAL
+                                if not self._continuous:
+                                    idle_due = time.monotonic() + INTERVAL
                                 with self._condition:
                                     if self._state == "starting":
                                         self._state = "active"
