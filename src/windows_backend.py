@@ -5,10 +5,14 @@ adapter/preflight; tests use the same packet layout with a fake API.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import ctypes as C
 from dataclasses import dataclass
+import logging
 import time
+
+log = logging.getLogger(__name__)
 
 # Windows uses 32-bit LONG/DWORD even on 64-bit hosts. Do not use the host's
 # c_long: it is 64 bits on many Unix test hosts.
@@ -23,6 +27,9 @@ PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y = 1, 4, 8
 MOUSE_MOVE, RIGHT_DOWN, RIGHT_UP = 0x0001, 0x0008, 0x0010
 MOUSE_VIRTUAL_DESK, MOUSE_ABSOLUTE = 0x4000, 0x8000
 ERROR_NOT_READY = 21
+ERROR_INVALID_PARAMETER = 87
+RESET_LIMIT = 3
+RESET_WINDOW_SECONDS = 10.0
 
 
 class Point(C.Structure):
@@ -112,6 +119,40 @@ def _error(operation, code):
     )
 
 
+class PenInjectionError(RuntimeError):
+    """An explicit rejection from InjectSyntheticPointerInput, not SendInput."""
+
+    def __init__(self, code, detail):
+        self.code = code
+        super().__init__(f"Injecting Windows pen event failed (Windows error {code}): {detail}")
+
+
+@dataclass(frozen=True)
+class PenPacket:
+    """Bounded diagnostic metadata, never screenshot pixels or credentials."""
+
+    flags: int
+    pointer_id: int
+    point: tuple[int, int]
+    pressure: int
+    tilt: tuple[int, int]
+    pen_flags: int
+    pen_mask: int
+
+    @classmethod
+    def from_native(cls, packet):
+        pen = packet.penInfo
+        info = pen.pointerInfo
+        return cls(info.pointerFlags, info.pointerId,
+                   (info.ptPixelLocation.x, info.ptPixelLocation.y),
+                   pen.pressure, (pen.tiltX, pen.tiltY), pen.penFlags, pen.penMask)
+
+    def __str__(self):
+        return (f"flags=0x{self.flags:05x} id={self.pointer_id} point={self.point} "
+                f"pressure={self.pressure} tilt={self.tilt} "
+                f"penFlags=0x{self.pen_flags:x} penMask=0x{self.pen_mask:x}")
+
+
 @contextmanager
 def physical_pixels(user32):
     """Use real pixel coordinates on this thread, then restore its context."""
@@ -194,9 +235,23 @@ class Win32API:
         except AttributeError as exc:
             raise RuntimeError("Native Windows pen input requires Windows 10 version 1809 "
                                "or later (including Windows 11).") from exc
+        self._handle = None
+        self._last_packet = None
+        self._open_pen()
+
+    def _open_pen(self):
         self._handle = self._create(PT_PEN, 1, FEEDBACK_NONE)
         if not self._handle:
             raise _error("Creating Windows synthetic pen", self._last_error())
+        self._last_packet = None
+
+    def reset_pen(self):
+        """Discard the invalid native stream; never replay a rejected packet."""
+        self.close()
+        with physical_pixels(self.user32):
+            if _geometry(self.user32) != self.geometry:
+                raise RuntimeError("Windows display geometry changed; reconnect to recalibrate")
+        self._open_pen()
 
     def pen(self, packet):
         if not self._handle:
@@ -207,10 +262,16 @@ class Win32API:
         while True:
             with physical_pixels(self.user32):
                 if self._inject(self._handle, C.byref(packet), 1):
+                    self._last_packet = PenPacket.from_native(packet)
                     return
+                # Read last-error before another native operation can change it.
                 code = self._last_error()
             if code != ERROR_NOT_READY or time.monotonic() >= deadline:
-                raise _error("Injecting Windows pen event", code)
+                detail = (f"rejected [{PenPacket.from_native(packet)}]; "
+                          f"last accepted [{self._last_packet}]")
+                error = PenInjectionError(code, detail)
+                log.warning("%s", error)
+                raise error
             time.sleep(0.001)
 
     def right_button(self, x, y, pressed):
@@ -240,13 +301,19 @@ class WindowsInputBackend:
         self.screen_width = self.api.geometry.width
         self.screen_height = self.api.geometry.height
         self._near = self._tip = self._aux = self._eraser = False
-        self._closed = False
-        self._position = (0, 0)
+        self._closed = self._closing = False
+        # Track physical pen position independently from auxiliary mouse events.
+        self._position = self._pen_position = (0, 0)
         self._tilt = (0, 0)
+        self._wait_for_lift = False
+        self._invalid_stream = False
+        self._resets = deque()
 
     def _emit(self, x, y, flags, pressure=0, tilt=(0, 0), eraser=False):
         if self._closed:
             raise RuntimeError("Windows pen backend is closed")
+        if self._invalid_stream:
+            raise RuntimeError("Windows pen stream is invalid; no more pen packets may be injected")
         packet = PointerTypeInfo()
         packet.type = PT_PEN
         pen = packet.penInfo
@@ -261,12 +328,52 @@ class WindowsInputBackend:
         pen.pressure = round(max(0, min(pressure, 1)) * 1024)
         pen.tiltX, pen.tiltY = (round(max(-1, min(t, 1)) * 90) for t in tilt)
         self.api.pen(packet)
-        self._position = (x, y)
+        self._position = self._pen_position = (x, y)
         self._tilt = tilt
+
+    @contextmanager
+    def _recover_invalid_parameter(self, *, interrupted_contact):
+        try:
+            yield
+        except PenInjectionError as exc:
+            if exc.code != ERROR_INVALID_PARAMETER:
+                raise
+            # A rejected transition may invalidate Windows' entire pen stream.
+            # Even if recovery fails, cleanup must not inject into that stream.
+            self._invalid_stream = True
+            if self._closing:
+                raise
+            now = time.monotonic()
+            while self._resets and now - self._resets[0] >= RESET_WINDOW_SECONDS:
+                self._resets.popleft()
+            if len(self._resets) >= RESET_LIMIT:
+                raise RuntimeError(
+                    f"Windows pen recovery limit reached ({RESET_LIMIT} resets in "
+                    f"{RESET_WINDOW_SECONDS:g}s); disconnecting safely. Last rejection: {exc}"
+                ) from exc
+            self._resets.append(now)
+            try:
+                # Release a held auxiliary mouse button before replacing the pen.
+                # Do not send another pen packet into an invalid native stream.
+                self.button_up(*self._position)
+                self.api.reset_pen()
+            except Exception as reset_error:
+                raise RuntimeError(
+                    f"Windows pen recovery failed after error 87: {reset_error}; "
+                    f"original rejection: {exc}"
+                ) from reset_error
+            self._near = self._tip = False
+            self._invalid_stream = False
+            self._wait_for_lift = interrupted_contact
+            log.warning("Windows pen recovered from error 87; %s (reset %d/%d in %gs).",
+                        "discarding remainder of interrupted stroke until lift"
+                        if interrupted_contact else "ready for next hover or stroke",
+                        len(self._resets), RESET_LIMIT, RESET_WINDOW_SECONDS)
 
     def _enter(self, x, y, tilt, eraser):
         if self._near and self._eraser != eraser:
-            self.pen_leave(*self._position)
+            self.button_up(*self._position)
+            self._leave_pen()
         if not self._near:
             self._emit(x, y, IN_RANGE | UPDATE, tilt=tilt, eraser=eraser)
             self._near, self._eraser = True, eraser
@@ -274,27 +381,48 @@ class WindowsInputBackend:
         return False
 
     def move(self, x, y, pressure, tilt_x, tilt_y, eraser):
+        if self._wait_for_lift:
+            return
         tilt = (tilt_x, tilt_y)
-        if not self._enter(x, y, tilt, eraser):
-            self._emit(x, y, IN_RANGE | UPDATE | (IN_CONTACT if self._tip else 0),
-                       pressure if self._tip else 0, tilt, eraser)
+        with self._recover_invalid_parameter(interrupted_contact=self._tip):
+            if not self._enter(x, y, tilt, eraser):
+                self._emit(x, y, IN_RANGE | UPDATE | (IN_CONTACT if self._tip else 0),
+                           pressure if self._tip else 0, tilt, eraser)
 
     def pen_down(self, x, y, pressure, tilt_x, tilt_y, eraser):
-        tilt = (tilt_x, tilt_y)
-        self._enter(x, y, tilt, eraser)
-        if self._tip:
-            self.move(x, y, pressure, tilt_x, tilt_y, eraser)
+        if self._wait_for_lift:
             return
-        self._emit(x, y, IN_RANGE | IN_CONTACT | DOWN, pressure, tilt, eraser)
-        self._tip = True
+        tilt = (tilt_x, tilt_y)
+        with self._recover_invalid_parameter(interrupted_contact=True):
+            self._enter(x, y, tilt, eraser)
+            flags = UPDATE if self._tip else DOWN
+            self._emit(x, y, IN_RANGE | IN_CONTACT | flags, pressure, tilt, eraser)
+            self._tip = True
 
-    def pen_up(self, x, y):
+    def _release_tip(self):
         if self._tip:
-            self._emit(x, y, IN_RANGE | UP, tilt=self._tilt, eraser=self._eraser)
+            # Release at the last ACCEPTED pen coordinate, not at a new
+            # position received in the same device report as tip-up. An UP
+            # must never implicitly draw/move a still-active contact.
+            self._emit(*self._pen_position, IN_RANGE | UP,
+                       tilt=self._tilt, eraser=self._eraser)
             self._tip = False
 
+    def pen_up(self, x, y):
+        if self._wait_for_lift:
+            # Physical lift ends the suppression period; no stale native UP.
+            self._wait_for_lift = False
+            return
+        if self._tip:
+            with self._recover_invalid_parameter(interrupted_contact=False):
+                self._release_tip()
+                old_point = self.api.geometry.virtual_point(*self._pen_position)
+                if self.api.geometry.virtual_point(x, y) != old_point:
+                    # Any new coordinates are a zero-pressure HOVER after UP.
+                    self._emit(x, y, IN_RANGE | UPDATE, tilt=self._tilt, eraser=self._eraser)
+
     def button_down(self, x, y):
-        if not self._aux:
+        if not self._aux and not self._wait_for_lift:
             self.api.right_button(x, y, True)
             self._aux = True
             self._position = (x, y)
@@ -305,20 +433,29 @@ class WindowsInputBackend:
             self._aux = False
             self._position = (x, y)
 
+    def _leave_pen(self):
+        if self._invalid_stream:
+            # No legal transition is known. The controller will destroy the
+            # synthetic device once the dispatcher has stopped.
+            return
+        self._release_tip()
+        if self._near:
+            self._emit(*self._pen_position, UPDATE, tilt=self._tilt, eraser=self._eraser)
+            self._near = False
+
     def pen_leave(self, x, y):
+        self._wait_for_lift = False
         failure = None
-        for release in (self.button_up, self.pen_up):
-            try:
-                release(x, y)
-            except Exception as exc:
-                failure = failure or exc
-        if self._near and not self._tip:
-            try:
-                self._emit(x, y, UPDATE, tilt=self._tilt, eraser=self._eraser)
-            except Exception as exc:
-                failure = failure or exc
-            else:
-                self._near = False
+        try:
+            self.button_up(x, y)
+        except Exception as exc:
+            failure = exc
+        # Proximity ended: no need to hover at a new coordinate before exit.
+        try:
+            with self._recover_invalid_parameter(interrupted_contact=False):
+                self._leave_pen()
+        except Exception as exc:
+            failure = failure or exc
         if failure:
             raise failure
 
@@ -326,6 +463,7 @@ class WindowsInputBackend:
         """After dispatch has joined, retry releases and destroy the device."""
         if self._closed:
             return
+        self._closing = True
         try:
             self.pen_leave(*self._position)
         finally:
