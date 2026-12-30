@@ -37,6 +37,12 @@ ROTATION_PROBE = (
     "printf 'koreader:'; cat /tmp/koreader-rotation 2>/dev/null; "
     'else cat /tmp/tablet-rotation 2>/dev/null | tail -n1; fi'
 )
+# Independent vocabulary for the new KOReader-only connector. The old
+# constants remain for historical tests until their contracts are migrated.
+KO_READER_ROTATION_READ = (
+    'test -f /mnt/us/koreader/patches/2-tablet-rotation.lua && '
+    'cat /tmp/koreader-rotation'
+)
 MONITOR_COMMANDS = {ROTATION_COMMAND: 'rotation', KOREADER_COMMAND: 'rotation',
                     SHORTCUT_COMMAND: 'shortcut'}
 
@@ -134,13 +140,22 @@ def route_command(command):
     command is never evaluated, even for malformed or hostile input.
     """
     command = " ".join(command.split())
-    if re.fullmatch(r'for dev in /sys/class/input/event\*/device; do .* done', command):
+    if (re.fullmatch(r'for dev in /sys/class/input/event\*/device; do .* done', command)
+            or re.fullmatch(r'for entry in /sys/class/input/event\*; do .* done', command)):
         return False, DEVICES, 0
     if (command.startswith('for axis in 00 01 18 1a 1b; do ')
             and '/sys/class/input/event2/device/abs_' in command
             and command.endswith('done')):
         payload = ''.join(f'{axis}:{lo}:{hi}\n' for axis, (lo, hi) in CAPS.items())
         return False, payload.encode(), 0
+    if command == KO_READER_ROTATION_READ:
+        return False, b'', 1  # Instance supplies real simulated rotation.
+    if (command.startswith('for axis in 00 01 18 1a 1b; do ')
+            and '/sys/class/input/event2/device/abs_$axis' in command
+            and command.endswith('done')):
+        # Model the raw sysfs bounds; absent axes are allowed.
+        return False, ''.join(f'{axis}:{lo} {hi}\n'
+                              for axis, (lo, hi) in CAPS.items()).encode(), 0
     if command in (ROTATION_PROBE, "cat /tmp/tablet-rotation 2>/dev/null | tail -n1"):
         return False, b'', 0
     if command in MONITOR_COMMANDS:
@@ -276,6 +291,13 @@ class KindleStub:
         with self._lock:
             self._commands.append(command)
         stream, response, status = route_command(command)
+        if command == KO_READER_ROTATION_READ:
+            with self._lock:
+                angle = self.koreader_angle
+            if angle is not None:
+                response, status = f'{angle}\n'.encode(), 0
+            else:
+                response, status = b'Rotation publisher unavailable\n', 1
         if command == ROTATION_PROBE and self.koreader_angle is not None:
             response = f'koreader:{self.koreader_angle}\n'.encode()
         outbox = None
@@ -335,6 +357,17 @@ class KindleStub:
                         elif self._outbox is outbox:
                             self._stream = self._outbox = None
                             self._ready.clear()
+
+    def write_known_hosts(self, path):
+        """Trust this ephemeral test server explicitly, never disable checking."""
+        if self._listener is None:
+            raise RuntimeError("Start the emulator before exporting its host key")
+        host = f"[{HOST}]:{self.port}" if self.port != 22 else HOST
+        path.write_text(f"{host} {self._key.get_name()} {self._key.get_base64()}\n")
+
+    def set_rotation(self, angle):
+        with self._lock:
+            self.koreader_angle = angle
 
     def wait_for_monitors(self, timeout=5):
         deadline = time.monotonic() + timeout

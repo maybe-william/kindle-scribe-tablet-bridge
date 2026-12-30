@@ -1,0 +1,4 @@
+# Headless Python foundation and retained reference-screen module.
+# No native desktop input, GUI or packaging dependencies in patch 0003.
+paramiko>=3.4,<6
+Pillow>=10

@@ -27,7 +27,8 @@ class RotationPatchTests(unittest.TestCase):
         self.client.set_missing_host_key_policy.assert_called_once_with(self.policy)
         self.client.connect.assert_called_once_with(hostname='127.0.0.1', port=2222,
             username='root', password='test-only', timeout=10,
-            banner_timeout=10, auth_timeout=10, channel_timeout=10)
+            banner_timeout=10, auth_timeout=10, channel_timeout=10,
+            allow_agent=False, look_for_keys=False)
         self.channel.set_combine_stderr.assert_called_once_with(True)
         self.channel.exec_command.assert_called_once_with(rotation._INSTALL)
         self.assertIn(rotation.LUA_SOURCE, rotation._INSTALL)

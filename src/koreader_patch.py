@@ -4,7 +4,7 @@ from __future__ import annotations
 import paramiko
 
 from .config import KindleConfig
-from .connector import ssh_connect_kwargs
+from .connector import configure_ssh_client, ssh_connect_kwargs
 
 PATCH_PATH = "/mnt/us/koreader/patches/2-tablet-rotation.lua"
 STATE_PATH = "/tmp/koreader-rotation"
@@ -82,8 +82,7 @@ def _change_patch(kindle: KindleConfig, install: bool, install_command: str,
         raise ValueError("Enter a Kindle host, username and valid SSH port.")
     client = paramiko.SSHClient()
     try:
-        client.load_system_host_keys()
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        configure_ssh_client(client, kindle)
         kwargs = ssh_connect_kwargs(kindle)
         kwargs.update(banner_timeout=10, auth_timeout=10, channel_timeout=10)
         client.connect(**kwargs)
