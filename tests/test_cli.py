@@ -36,7 +36,7 @@ class CLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/"profile.json"
             save_config(Config(KindleConfig(host="old",key_path="~/.ssh/key")),p)
-            args=main.parser().parse_args(["--config",str(p),"--host","new","--ask-password"])
+            args=main.parser().parse_args(["--config",str(p),"--host","new","--ask-password","--mirror-fps","8"])
             with patch.object(main.getpass,"getpass",return_value="test only"):
                 cfg=main.configured(args)
             self.assertEqual(cfg.kindle.host,"new")
@@ -44,6 +44,7 @@ class CLITests(unittest.TestCase):
             self.assertEqual(cfg.kindle.password,"test only")
             save_config(cfg,p)
             self.assertEqual(load_config(p).kindle.password,"")
+            self.assertEqual(load_config(p).tablet.mirror_fps,8)
 
     def test_permission_denial_never_opens_session(self):
         with patch.object(main,"check_permissions",side_effect=MacPermissionError("denied")), \

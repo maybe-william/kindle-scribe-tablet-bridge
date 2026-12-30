@@ -101,8 +101,8 @@ class ReferenceProtocolTests(unittest.TestCase):
             # The shell command normally runs on Linux/Kindle, not the Mac.
             uptime = root / "uptime"
             uptime.write_text("1234.56 7890.12\n")
-            def run(clear=False, payload=b""):
-                command = (frame_command(token, clear)
+            def run(clear=False, payload=b"", regions=False):
+                command = (frame_command(token, clear, regions=regions)
                            .replace(ACK_PATH, str(ack))
                            .replace(FRAME_PREFIX, str(root / "frame-"))
                            .replace("/proc/uptime", shlex.quote(str(uptime))))
@@ -133,7 +133,18 @@ class ReferenceProtocolTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertIn(b"mirror-commit serial=" + serial + b" uptime=1234.56\n", result.stdout)
             self.assertIn(trace.read_bytes(), result.stdout)
+            full_before = path.read_bytes()
+            regional = Path(str(path) + ".regions")
+            regional_pending = Path(str(regional) + ".pending")
+            for i in range(5):
+                region = b"x" + bytes([i])
+                self.assertEqual(run(payload=region, regions=True).returncode, 0)
+                self.assertEqual(regional.read_bytes(), region)
+                self.assertEqual(path.read_bytes(), full_before)
+            regional_pending.touch()
             self.assertEqual(run(clear=True).returncode, 0)
+            self.assertFalse(regional.exists())
+            self.assertFalse(regional_pending.exists())
             self.assertFalse(path.exists())
             self.assertFalse(pending.exists())
             self.assertFalse(trace.exists())

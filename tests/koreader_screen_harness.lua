@@ -25,13 +25,23 @@ local Screen = {getWidth = function() return w end, getHeight = function() retur
 local shown, scheduled, shows, closes, dirty = nil, nil, 0, 0, 0
 local UI = {}
 function UI:scheduleIn(seconds, fn)
-    assert((shown and seconds >= 0.05 and seconds <= 0.25) or (not shown and seconds == 1))
+    assert((shown and seconds >= 0.01 and seconds <= 0.05) or (not shown and seconds == 1))
     delay, scheduled = seconds, fn
 end
 function UI:show(widget, mode) assert(mode == "full"); shown = widget; shows = shows + 1 end
 function UI:close(widget, mode) assert(widget == shown and mode == "full"); shown = nil; closes = closes + 1 end
 function UI:isWidgetShown(widget) return widget == shown end
-function UI:setDirty(widget, mode) assert(widget == shown and (mode == "ui" or mode == "full")); dirty = dirty + 1 end
+local direct_updates, fallback_updates = {}, {}
+local topmost = true
+function UI:getTopmostVisibleWidget() return topmost and shown or {} end
+function UI:setDirty(widget, mode, area)
+    assert((widget == shown or widget == nil and area) and (mode == "ui" or mode == "full"))
+    if area then
+        local updates = widget == nil and direct_updates or fallback_updates
+        updates[#updates+1] = area
+    end
+    dirty = dirty + 1
+end
 local Widget = {}
 function Widget:extend(obj) obj.__index = obj; return setmetatable(obj, {__index=self}) end
 function Widget:new(obj) return setmetatable(obj, {__index=self}) end
@@ -56,12 +66,12 @@ package.loaded["ffi/blitbuffer"] = {COLOR_WHITE = 255, TYPE_BB8 = 1,
         ffi.fill(data, pitch * ih, 123)
         local buffer = {data=data, w=iw, h=ih, pitch=pitch, freed=false}
         function buffer:getPixelP(x, y)
-            assert(not self.freed and x == 0 and y >= 0 and y < ih)
+            assert(not self.freed and x >= 0 and x < iw and y >= 0 and y < ih)
             if fail_fast and iw == w and y == 1 then error("fast scaling fault") end
             if simulated_scale_delay and iw == w and y == 0 then
                 write(uptime, string.format("%.2f 0.00\n", now + simulated_scale_delay))
             end
-            return self.data + y * pitch
+            return self.data + y * pitch + x
         end
         function buffer:free()
             assert(not self.freed, "double free")
@@ -181,14 +191,50 @@ local real_buffer = shown.image
 local reversed = real:reverse()
 sendFrame("f", 270, reversed, 800, 600); tick(); expectImage(reversed, 800, 600)
 assert(shown.image == real_buffer)
+-- Simulate direct visible framebuffer painting on a topmost overlay.
+local blits = {}
+Screen.bb = {blitFrom=function(_, image, x, y, sx, sy, iw, ih)
+    assert(image == real_buffer and x == sx and y == sy and iw > 0 and ih > 0)
+    blits[#blits+1] = {x=x, y=y, w=iw, h=ih}
+end}
+shown:paintTo({blitFrom=function() end}, 0, 0)
+local regions_path = frame .. ".regions"
+local function regionBundle(bundle_id, base, entries, tail)
+    local data = string.rep(bundle_id, 32) .. " " .. string.rep(base, 32) .. " 270 800 600 " .. #entries .. "\n"
+    for _, e in ipairs(entries) do
+        data = data .. e[1] .. " " .. e[2] .. " " .. e[3] .. " " .. e[4] .. " " .. e[5] .. "\n" .. e[6]
+    end
+    write(regions_path, data .. (tail or ""))
+end
+local tile1, tile2 = {1, 200, 100, 100, 100, string.char(17):rep(10000)},
+                     {2, 250, 150, 100, 100, string.char(238):rep(10000)}
+regionBundle("a", "f", {tile1, tile2}); tick()
+assert(#blits == 2 and #direct_updates == 2 and shown.image == real_buffer)
+assert(read(trace):match("kind=regions regions=2 paint_path=region"))
+local function sample(x,y)
+    return real_buffer.data[math.ceil(y*h/600)*real_buffer.pitch + math.ceil(x*w/800)]
+end
+assert(sample(200,100) == 17 and sample(250,150) == 238)
+assert(sample(0,0) == reversed:byte(1))
+assert(blits[1].w < w and blits[1].h < h)
+local old = #blits
+tick(); assert(#blits == old, "duplicate region batch must not repaint")
+regionBundle("b", "e", {{3, 0, 0, 1, 1, "x"}}); tick(); assert(#blits == old)
+regionBundle("c", "f", {{3, 0, 0, 1, 1, "x"}}, "extra"); tick(); assert(#blits == old)
+regionBundle("d", "f", {{3, 0, 0, 1, 1, "x"}}); topmost=false; tick()
+assert(#blits == old and #fallback_updates == 1, "do not paint over a different topmost widget")
+-- A new full frame overwrites regional detail; old generation cannot reapply.
+sendFrame("e", 270, real, 800, 600); tick(); expectImage(real, 800, 600)
+assert(shown.image == real_buffer)
+topmost=true
 -- Simulate the wall time spent scaling; account for it in the next poll,
 -- and leave a bounded UI yield if processing overruns.
-simulated_scale_delay = 0.10
+simulated_scale_delay = 0.02
 sendFrame("8", 270, "efgh"); tick()
-assert(math.abs(delay - 0.15) < 0.001 and read(trace):match("scale_ms=100"))
+assert(math.abs(delay - 0.03) < 0.001 and read(trace):match("scale_ms=20"))
 simulated_scale_delay = 0.40
 sendFrame("9", 270, "ijkl"); tick()
-assert(delay == 0.05 and read(trace):match("scale_ms=400"))
+assert(delay == 0.01 and read(trace):match("scale_ms=400"))
 simulated_scale_delay = nil
 -- A fault after starting to write a reused image destroys that buffer;
 -- the generic compatibility path takes over once, with no half-frame.
@@ -204,7 +250,9 @@ assert(not shown.image and dirty == before + 1 and not read(trace))
 fail_generic = false
 sendFrame("d", 270, "yz12"); tick(); assert(shown.image.generic)
 
+write(regions_path .. ".pending", "interrupted")
 os.remove(request); tick(); assert(not shown and not read(ack) and closes == 1 and not read(frame))
+assert(not read(regions_path) and not read(regions_path .. ".pending"))
 send(token2, 1035); tick(); assert(shown and read(ack) == token2)
 frame, trace = frame_prefix .. token2, frame_prefix .. token2 .. ".rendered"
 sendFrame("1", 270, "abcd"); tick(); assert(shown.image)

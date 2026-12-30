@@ -33,8 +33,8 @@ local request = "/tmp/koreader-tablet-screen-request"
 local ack = "/tmp/koreader-tablet-screen-active"
 local ready = "/tmp/koreader-tablet-screen-ready"
 local frame_prefix = "/tmp/koreader-tablet-screen-frame-"
-local full_refresh_every = 20 -- Limit ghosting without flashing on every frame.
-local active_poll_seconds = 0.25
+local full_flash_seconds = 30 -- Flash by elapsed time, not regional frame count.
+local active_poll_seconds = 0.05
 local overlay, token, generation, retired
 local reportRender, uptime
 local Blank = Widget:extend{modal = true, covers_fullscreen = true}
@@ -61,6 +61,7 @@ function Blank:paintTo(bb, x, y)
         bb:blitFrom(self.image, x, y, 0, 0, self.dimen.w, self.dimen.h)
         if new_frame then
             self.paint_ms = millis(started)
+            self.paint_path = "widget"
             self.painted_serial = self.loaded_serial
             self.painted_count = (self.painted_count or 0) + 1
             if reportRender then reportRender(self, "painted") end
@@ -77,6 +78,7 @@ local function clearImage(widget)
         widget.image = nil
     end
     widget.frame_header, widget.scale_plan = nil, nil
+    widget.region_header, widget.region_sequence = nil, nil
     return changed
 end
 
@@ -194,9 +196,99 @@ local function loadFrame(widget, id)
         return clearImage(widget) or had_image
     end
     widget.frame_header = header
+    widget.region_header, widget.region_sequence = nil, nil
+    widget.render_kind, widget.region_count = "full", 0
     widget.load_ms = millis(started)
     return true
 end
+-- Each bundle references the exact full-image generation plus its own grid.
+-- Validate every entry before touching a buffer; old batches may be skipped
+-- freely, and the next full snapshot repairs any missed tiles.
+local function loadRegions(widget, id)
+    if not widget.image or widget.fast_scale_failed or not widget.frame_header then return nil end
+    local f = io.open(frame_prefix .. id .. ".regions", "rb")
+    if not f then return nil end
+    local header = f:read("*l") or ""
+    local serial, base, angle, gw, gh, count = header:match(
+        "^([0-9a-f]+) ([0-9a-f]+) (%d+) (%d+) (%d+) (%d+)$")
+    angle, gw, gh, count = tonumber(angle), tonumber(gw), tonumber(gh), tonumber(count)
+    if not serial or #serial ~= 32 or base ~= widget.frame_header:sub(1, 32)
+            or angle ~= (-Screen:getRotationMode() * 90) % 360
+            or not gw or not gh or gw < 1 or gh < 1 or gw > 800 or gh > 800
+            or not count or count < 1 or count > 3 or header == widget.region_header then
+        f:close()
+        return nil
+    end
+    local started = clock()
+    local entries, last = {}, 0
+    for i = 1, count do
+        local line = f:read("*l") or ""
+        local seq, x, y, w, h = line:match("^(%d+) (%d+) (%d+) (%d+) (%d+)$")
+        seq, x, y, w, h = tonumber(seq), tonumber(x), tonumber(y), tonumber(w), tonumber(h)
+        if not seq or seq <= last or seq > 2147483647 or not w or not h
+                or w < 1 or h < 1 or w > 100 or h > 100 or x+w > gw or y+h > gh then
+            f:close()
+            return nil
+        end
+        local pixels = f:read(w*h)
+        if not pixels or #pixels ~= w*h then f:close(); return nil end
+        if seq > (widget.region_sequence or 0) then
+            entries[#entries+1] = {seq=seq, x=x, y=y, w=w, h=h, pixels=pixels}
+        end
+        last = seq
+    end
+    local extra = f:read(1)
+    f:close()
+    if extra or #entries == 0 then return nil end
+    widget.read_ms = millis(started)
+    local scale_started = clock()
+    local ffi = require("ffi")
+    local dw, dh = widget.dimen.w, widget.dimen.h
+    local dirty = {}
+    local ok, err = pcall(function()
+        for _, e in ipairs(entries) do
+            -- These bounds correspond exactly to nearest-neighbour pixels in
+            -- the full reference grid, including non-integer scale factors.
+            local x0, y0 = math.ceil(e.x*dw/gw), math.ceil(e.y*dh/gh)
+            local x1, y1 = math.ceil((e.x+e.w)*dw/gw), math.ceil((e.y+e.h)*dh/gh)
+            local src = ffi.cast("const uint8_t *", e.pixels)
+            local previous, previous_y
+            if x1 > x0 and y1 > y0 then
+                local xs = ffi.new("int[?]", x1-x0)
+                for x = x0, x1-1 do xs[x-x0] = math.floor(x*gw/dw)-e.x end
+                for y = y0, y1-1 do
+                    local sy = math.floor(y*gh/dh)-e.y
+                    local dst = ffi.cast("uint8_t *", widget.image:getPixelP(x0, y))
+                    assert(dst ~= nil, "Missing regional destination")
+                    if sy == previous_y then
+                        ffi.copy(dst, previous, x1-x0)
+                    else
+                        local row = src + sy*e.w
+                        for x = 0, x1-x0-1 do dst[x] = row[xs[x]] end
+                    end
+                    previous, previous_y = dst, sy
+                end
+                dirty[#dirty+1] = Geom:new{x=x0, y=y0, w=x1-x0, h=y1-y0}
+            end
+        end
+    end)
+    if not ok then
+        -- A failed write might have changed pixels. Rebase from the full slot
+        -- and use ordinary painting, rather than displaying a half-written tile.
+        widget.frame_header = nil
+        widget.fast_scale_failed = true
+        local have_logger, logger = pcall(require, "logger")
+        if have_logger then logger.warn("Tablet regional scaling failed:", err) end
+        return nil, true
+    end
+    widget.region_header, widget.region_sequence = header, last
+    widget.prepare_ms, widget.scale_ms = 0, millis(scale_started)
+    widget.load_ms = millis(started)
+    widget.paint_ms, widget.drain_ms = nil, nil
+    widget.render_kind, widget.region_count = "regions", #entries
+    return dirty, serial
+end
+
 function Blank:onGesture() return true end
 function Blank:onKeyPress() return true end
 function Blank:onKeyRelease() return true end
@@ -215,6 +307,9 @@ local function closeOverlay()
         retired = token
         os.remove(ack)
         os.remove(frame_prefix .. token)
+        os.remove(frame_prefix .. token .. ".pending")
+        os.remove(frame_prefix .. token .. ".regions")
+        os.remove(frame_prefix .. token .. ".regions.pending")
         os.remove(frame_prefix .. token .. ".rendered")
         os.remove(frame_prefix .. token .. ".rendered.pending")
         clearImage(overlay)
@@ -248,12 +343,13 @@ reportRender = function(widget, stage)
         if stage == "painted" then widget.painted_at = now end
         if stage == "drained" then widget.drained_at = now end
         local status = string.format(
-            "mirror-render loaded=%s load_count=%d loaded_at=%s painted=%s paint_count=%d painted_at=%s drained=%s drained_at=%s mode=%s scale_path=%s read_ms=%s prepare_ms=%s scale_ms=%s load_ms=%s paint_ms=%s drain_ms=%s",
+            "mirror-render loaded=%s load_count=%d loaded_at=%s painted=%s paint_count=%d painted_at=%s drained=%s drained_at=%s mode=%s scale_path=%s read_ms=%s prepare_ms=%s scale_ms=%s load_ms=%s paint_ms=%s drain_ms=%s kind=%s regions=%d paint_path=%s",
             widget.loaded_serial or "-", widget.loaded_count or 0, widget.loaded_at or "-",
             widget.painted_serial or "-", widget.painted_count or 0, widget.painted_at or "-",
             widget.drained_serial or "-", widget.drained_at or "-", widget.refresh_mode or "none",
             widget.scale_path or "-", widget.read_ms or "-", widget.prepare_ms or "-",
-            widget.scale_ms or "-", widget.load_ms or "-", widget.paint_ms or "-", widget.drain_ms or "-")
+            widget.scale_ms or "-", widget.load_ms or "-", widget.paint_ms or "-", widget.drain_ms or "-",
+            widget.render_kind or "-", widget.region_count or 0, widget.paint_path or "-")
         local path = frame_prefix .. token .. ".rendered"
         local pending = path .. ".pending"
         if write(pending, status) then
@@ -262,6 +358,62 @@ reportRender = function(widget, stage)
             os.remove(pending)
         end
     end)
+end
+
+local function repaint(widget)
+    if type(UIManager.forceRePaint) ~= "function" or widget.force_failed then return end
+    local started = clock()
+    local ok, err = pcall(UIManager.forceRePaint, UIManager)
+    if not ok then
+        widget.force_failed = true
+        local have_logger, logger = pcall(require, "logger")
+        if have_logger then logger.warn("Tablet immediate repaint failed:", err) end
+    elseif widget.image and widget.painted_serial == widget.loaded_serial then
+        widget.drained_serial = widget.loaded_serial
+        widget.drain_ms = millis(started)
+        reportRender(widget, "drained")
+    end
+end
+
+local function showFrame(widget, serial, mode, regions)
+    -- If our previous image is on the framebuffer and we're topmost, it is
+    -- safe to blit just the updated rectangles into the owned screen surface.
+    -- The full backing image is retained for arbitrary later UI repaints.
+    local previous_painted = widget.painted_serial == widget.loaded_serial
+    widget.loaded_serial = serial
+    widget.loaded_count = (widget.loaded_count or 0) + 1
+    widget.refresh_mode = mode
+    widget.paint_path = nil
+    reportRender(widget, "loaded")
+    local direct = false
+    if regions and previous_painted and Screen.bb and type(UIManager.getTopmostVisibleWidget) == "function" then
+        local started = clock()
+        direct = pcall(function()
+            assert(UIManager:getTopmostVisibleWidget() == widget)
+            if type(Screen.beforePaint) == "function" then Screen:beforePaint() end
+            for _, area in ipairs(regions) do
+                Screen.bb:blitFrom(widget.image, area.x, area.y, area.x, area.y, area.w, area.h)
+                UIManager:setDirty(nil, mode, area)
+            end
+        end)
+        if direct then
+            widget.paint_ms = millis(started)
+            widget.paint_path = "region"
+            widget.painted_serial = serial
+            widget.painted_count = (widget.painted_count or 0) + 1
+            reportRender(widget, "painted")
+        end
+    end
+    if not direct then
+        if regions then
+            -- Compatible path: KOReader owns normal stack painting, but only
+            -- the indicated regions need physical refresh.
+            for _, area in ipairs(regions) do UIManager:setDirty(widget, mode, area) end
+        else
+            UIManager:setDirty(widget, mode)
+        end
+    end
+    repaint(widget)
 end
 
 local function update()
@@ -281,6 +433,9 @@ local function update()
             -- Never reopen a modal that KOReader closed independently.
             retired = token
             os.remove(frame_prefix .. token)
+            os.remove(frame_prefix .. token .. ".pending")
+            os.remove(frame_prefix .. token .. ".regions")
+            os.remove(frame_prefix .. token .. ".regions.pending")
             os.remove(frame_prefix .. token .. ".rendered")
             os.remove(frame_prefix .. token .. ".rendered.pending")
             clearImage(overlay)
@@ -290,6 +445,7 @@ local function update()
             closeOverlay()
             overlay = Blank:new{dimen = Geom:new{w = Screen:getWidth(), h = Screen:getHeight()}}
             UIManager:show(overlay, "full")
+            overlay.last_flash_at = clock()
             token = id
             if not write(ack, token) then closeOverlay(); os.remove(ready); return false end
             reportRender(overlay, "ready")
@@ -303,46 +459,36 @@ local function update()
             end
             local changed = loadFrame(overlay, token)
             if resized or changed then
-                -- A full e-ink refresh flashes. Use the normal grayscale UI
-                -- waveform for reference images, retaining occasional full
-                -- refreshes and full clears on resize or Stop mirroring.
-                local mode = "full"
-                if not resized and overlay.image then
-                    overlay.mirror_updates = (overlay.mirror_updates or 0) + 1
-                    if overlay.mirror_updates < full_refresh_every then
-                        mode = "ui"
-                    else
-                        overlay.mirror_updates = 0
-                    end
-                else
-                    overlay.mirror_updates = 0
+                local mode = "ui"
+                local current = clock()
+                if resized or not overlay.image or
+                        (current and overlay.last_flash_at and current-overlay.last_flash_at >= full_flash_seconds) then
+                    mode = "full"
+                    overlay.last_flash_at = current
                 end
                 if overlay.image then
-                    overlay.loaded_serial = overlay.frame_header:sub(1, 32)
-                    overlay.loaded_count = (overlay.loaded_count or 0) + 1
-                    overlay.refresh_mode = mode
-                    reportRender(overlay, "loaded")
+                    showFrame(overlay, overlay.frame_header:sub(1, 32), mode)
                 else
                     overlay.loaded_serial = nil
                     os.remove(frame_prefix .. token .. ".rendered")
                     os.remove(frame_prefix .. token .. ".rendered.pending")
+                    UIManager:setDirty(overlay, "full")
+                    repaint(overlay)
                 end
-                UIManager:setDirty(overlay, mode)
-                -- setDirty queues work. Drain the existing paint/refresh
-                -- queues now when supported, without changing the waveform.
-                -- Older KOReader versions still use the normal UI tick.
-                if type(UIManager.forceRePaint) == "function" and not overlay.force_failed then
-                    local repaint_started = clock()
-                    local ok, err = pcall(UIManager.forceRePaint, UIManager)
-                    if not ok then
-                        -- Retain the ordinary queued repaint on incompatible builds.
-                        overlay.force_failed = true
-                        local have_logger, logger = pcall(require, "logger")
-                        if have_logger then logger.warn("Tablet immediate repaint failed:", err) end
-                    elseif overlay.image and overlay.painted_serial == overlay.loaded_serial then
-                        overlay.drained_serial = overlay.loaded_serial
-                        overlay.drain_ms = millis(repaint_started)
-                        reportRender(overlay, "drained")
+            elseif overlay.image then
+                local areas, serial = loadRegions(overlay, token)
+                if areas and #areas > 0 then
+                    showFrame(overlay, serial, "ui", areas)
+                elseif serial == true then
+                    -- Rebuild after an incomplete regional write.
+                    loadFrame(overlay, token)
+                    if overlay.image then
+                        showFrame(overlay, overlay.frame_header:sub(1, 32), "ui")
+                    else
+                        overlay.loaded_serial = nil
+                        os.remove(frame_prefix .. token .. ".rendered")
+                        UIManager:setDirty(overlay, "full")
+                        repaint(overlay)
                     end
                 end
             end
@@ -365,7 +511,7 @@ local function tick()
     local elapsed = millis(started)
     local delay = 1
     if overlay then
-        delay = math.max(0.05, active_poll_seconds - (type(elapsed) == "number" and elapsed / 1000 or 0))
+        delay = math.max(0.01, active_poll_seconds - (type(elapsed) == "number" and elapsed / 1000 or 0))
     end
     UIManager:scheduleIn(delay, tick)
 end
@@ -448,7 +594,7 @@ for stale in "$frame_prefix"*; do
     owner=${{suffix%%.*}}
     case "$owner" in ''|*[!0-9a-f]*) continue;; esac
     [ "${{#owner}}" -eq 32 ] || continue
-    case "$suffix" in "$owner"|"$owner.pending"|"$owner.rendered"|"$owner.rendered.pending"|"$owner".??????)
+    case "$suffix" in "$owner"|"$owner.pending"|"$owner.rendered"|"$owner.rendered.pending"|"$owner.regions"|"$owner.regions.pending"|"$owner".??????)
         rm -f "$stale" || :
         ;;
     esac
@@ -473,7 +619,7 @@ read -r owner instance expiry < "$request"
 [ "$expiry" -gt "$now" ] || exit 1
 ''' + write + f'cat "{FRAME_PREFIX}$token.rendered" 2>/dev/null || :\n'
     if action == "stop":
-        return header + f'rm -f "{FRAME_PREFIX}$token" "{FRAME_PREFIX}$token.pending" "{FRAME_PREFIX}$token.rendered" "{FRAME_PREFIX}$token.rendered.pending"\n' + '''if read -r owner instance expiry < "$request" 2>/dev/null && [ "$owner" = "$token" ]; then
+        return header + f'rm -f "{FRAME_PREFIX}$token" "{FRAME_PREFIX}$token.pending" "{FRAME_PREFIX}$token.rendered" "{FRAME_PREFIX}$token.rendered.pending" "{FRAME_PREFIX}$token.regions" "{FRAME_PREFIX}$token.regions.pending"\n' + '''if read -r owner instance expiry < "$request" 2>/dev/null && [ "$owner" = "$token" ]; then
     rm -f "$request"
 fi
 for i in 1 2 3 4 5; do

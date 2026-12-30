@@ -70,7 +70,7 @@ def capture_primary():
     raise RuntimeError("Screen mirroring is supported on macOS and Windows only.")
 
 
-def encode_frame(image, screen_width, screen_height, calibration):
+def encode_frame(image, screen_width, screen_height, calibration, *, long_edge=LONG_EDGE):
     """Sample the effective calibrated rectangle in logical orientation."""
     from PIL import Image
     if screen_width <= 0 or screen_height <= 0:
@@ -88,7 +88,7 @@ def encode_frame(image, screen_width, screen_height, calibration):
     sx, sy = image.width / screen_width, image.height / screen_height
     box = (max(0, left * sx), max(0, top * sy),
            min(image.width, right * sx), min(image.height, bottom * sy))
-    factor = LONG_EDGE / max(width, height)
+    factor = long_edge / max(width, height)
     w, h = max(1, round(width * factor)), max(1, round(height * factor))
     # capture_primary already supplies grayscale images; avoid copying a
     # full-resolution desktop twice on each half-second cache cycle.
@@ -100,13 +100,17 @@ def encode_frame(image, screen_width, screen_height, calibration):
     return header + gray.tobytes()
 
 
-def frame_command(token, clear=False):
+def frame_command(token, clear=False, *, regions=False):
     """Token-local file and atomic replace; input comes only through stdin."""
     if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
         raise ValueError("Invalid screen session token")
     path = FRAME_PREFIX + token
     if clear:
-        return f"rm -f '{path}' '{path}.pending' '{path}.rendered' '{path}.rendered.pending'"
+        return (f"rm -f '{path}' '{path}.pending' '{path}.rendered' '{path}.rendered.pending' "
+                f"'{path}.regions' '{path}.regions.pending'")
+    trace = path + ".rendered"
+    if regions:
+        path += ".regions"
     return f"""set -eu
 umask 077
 frame='{path}'
@@ -125,7 +129,7 @@ mv -f "$tmp" "$frame"
 if read -r serial fields < "$frame" && read -r uptime rest < /proc/uptime; then
     printf 'mirror-commit serial=%s uptime=%s\n' "$serial" "$uptime"
 fi
-cat "$frame.rendered" 2>/dev/null || :
+cat '{trace}' 2>/dev/null || :
 """
 
 
@@ -171,7 +175,7 @@ class FrameTransport:
                     receive_status()
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Screenshot command timed out")
-                time.sleep(0.025)
+                time.sleep(0.005)
             while channel.recv_ready():
                 receive_status()
                 if time.monotonic() >= deadline:
@@ -182,6 +186,9 @@ class FrameTransport:
 
     def publish(self, payload):
         log_mirror_telemetry(self._run(frame_command(self.token), payload))
+
+    def publish_regions(self, payload):
+        log_mirror_telemetry(self._run(frame_command(self.token, regions=True), payload))
 
     def clear(self):
         self._run(frame_command(self.token, clear=True))

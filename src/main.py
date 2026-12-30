@@ -14,7 +14,8 @@ from .koreader_patch import change_rotation_patch
 from .koreader_screen import ScreenLease, RENEW_SECONDS, change_screen_patch
 from .macos_permissions import MacPermissionError, require_accessibility, require_screen_recording
 from .pen_handler import TabletHandler
-from .reference_screen import FrameTransport, ReferenceScreen, capture_primary
+from .reference_screen import FrameTransport, capture_primary
+from .regional_screen import HybridReferenceScreen, region_capture_for
 from .session import TabletSession
 
 log = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def check_permissions():
 
 
 def create_session(config, *, connector=None, backend_factory=make_backend,
-                   capture=capture_primary, lease=None):
+                   capture=capture_primary, capture_region=None, lease=None):
     """Build one KOReader-only, always-mirrored session.
 
     The injected backend/capture seams allow the complete pipeline to run on
@@ -68,10 +69,11 @@ def create_session(config, *, connector=None, backend_factory=make_backend,
     lease = lease if lease is not None else ScreenLease()
 
     def reference_factory(connection, handler):
-        reference = ReferenceScreen(FrameTransport(connection.ssh, lease.token),
-                                    handler.reference_calibration, capture,
-                                    pen_state=handler.reference_pen_state,
-                                    wake_event=handler.reference_wake_event())
+        reference = HybridReferenceScreen(
+            FrameTransport(connection.ssh, lease.token), handler.reference_calibration,
+            handler.reference_position, capture,
+            capture_region=capture_region or region_capture_for(capture),
+            wake_event=handler.reference_wake_event(), fps=config.tablet.mirror_fps)
         reference.request(True)
         return reference
 
@@ -96,6 +98,7 @@ def parser():
     p.add_argument("--pen-device")
     p.add_argument("--event-bits", type=int, choices=(32, 64))
     p.add_argument("--screen-region", type=float, nargs=4, metavar=("X", "Y", "W", "H"))
+    p.add_argument("--mirror-fps", type=int, help="Regional capture target (1–30 FPS; default 15)")
     p.add_argument("--save-config", action="store_true")
     action = p.add_mutually_exclusive_group()
     action.add_argument("--list-devices", action="store_true")
@@ -123,6 +126,8 @@ def configured(args):
         value = getattr(args, name)
         if value is not None:
             setattr(config, name, value)
+    if args.mirror_fps is not None:
+        config.tablet.mirror_fps = args.mirror_fps
     if args.screen_region is not None:
         config.tablet.screen_region = tuple(args.screen_region)
     validate_config(config, require_host=True)

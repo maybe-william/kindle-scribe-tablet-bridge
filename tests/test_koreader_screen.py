@@ -87,7 +87,7 @@ class ScreenPatchTests(unittest.TestCase):
                 function resize() w, h = h, w end
                 local UI = {}
                 function UI:scheduleIn(seconds, fn)
-                    assert(seconds == (shown and 0.25 or 1))
+                    assert(seconds == (shown and 0.05 or 1))
                     scheduled = fn
                 end
                 function tick()
@@ -168,7 +168,7 @@ class ScreenPatchTests(unittest.TestCase):
 
             for serial in range(1, 21):
                 write_frame(serial)
-            self.assertEqual(list(lua.globals().modes.values()), ["ui"] * 19 + ["full"])
+            self.assertEqual(list(lua.globals().modes.values()), ["ui"] * 20)
             self.assertEqual(lua.globals().drains, 20)
             self.assertIn(f"loaded={20:032x} load_count=20", trace.read_text())
             self.assertIn(f"painted={20:032x} paint_count=20", trace.read_text())
@@ -180,8 +180,11 @@ class ScreenPatchTests(unittest.TestCase):
             tick()  # The same frame header must not repaint or flash.
             self.assertEqual(len(lua.globals().modes), 20)
             self.assertEqual(lua.globals().drains, 20)
+            # Flash by elapsed time, not by number of frames.
+            uptime.write_text("1030.00 0.00\n")
+            request.write_text(f"{token} {ready.read_text().strip()} 1060\n")
             write_frame(21)
-            self.assertEqual(lua.globals().modes[21], "ui")
+            self.assertEqual(lua.globals().modes[21], "full")
             frame.unlink()
             tick()
             self.assertEqual(lua.globals().modes[22], "full")

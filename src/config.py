@@ -38,6 +38,7 @@ class TabletConfig:
     pressure_curve: float = 0.7
     pressure_floor: float = 0.05
     enable_tilt: bool = True
+    mirror_fps: int = 15
 
 
 @dataclass
@@ -69,6 +70,8 @@ def validate_tablet(tablet: TabletConfig) -> None:
         raise ValueError("pressure_floor must be between zero and one")
     if type(tablet.enable_tilt) is not bool:
         raise ValueError("enable_tilt must be a boolean")
+    if type(tablet.mirror_fps) is not int or not 1 <= tablet.mirror_fps <= 30:
+        raise ValueError("mirror_fps must be an integer between 1 and 30")
     region = tablet.screen_region
     if not isinstance(region, (tuple, list)) or len(region) != 4:
         raise ValueError("screen_region must contain x, y, width and height")

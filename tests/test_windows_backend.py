@@ -452,8 +452,12 @@ class WindowsPipelineTests(unittest.TestCase):
                 pen = api.packets[2].penInfo
                 self.assertEqual((pen.tiltX, pen.tiltY), (17, 12))
                 self.assertGreater(pen.pressure, 0)
-                eventually(lambda: stub.screen_snapshot()[2] == 2, timeout=4)
-                self.assertNotEqual(stub.screen_snapshot()[1], first)
+                # A very short stroke can end between regional samples.
+                # Hover over its end; no pen-up trigger or full sync required.
+                stub.send(sampler.report(in_range=True, x=2000, y=3000))
+                eventually(lambda: stub.region_snapshot()[1] >= 1, timeout=4)
+                self.assertEqual(stub.region_snapshot()[0].split(b"\n", 1)[0].split()[1], first[:32])
+                self.assertEqual(stub.screen_snapshot()[1], first)
             finally:
                 session.close()
             self.assertEqual(session.failures(), [])
@@ -500,7 +504,9 @@ class WindowsPipelineTests(unittest.TestCase):
                      win.IN_RANGE | win.UPDATE, win.IN_RANGE | win.IN_CONTACT | win.DOWN,
                      *([win.IN_RANGE | win.IN_CONTACT | win.UPDATE] * 3),
                      win.IN_RANGE | win.UP, win.UPDATE])
-                eventually(lambda: stub.screen_snapshot()[2] >= 2, timeout=4)
+                digitizer_region_before = stub.region_snapshot()[1]
+                stub.send(digitizer.report(in_range=True, x=2000, y=3000))
+                eventually(lambda: stub.region_snapshot()[1] > digitizer_region_before, timeout=4)
                 self.assertEqual(session.failures(), [])
             finally:
                 session.close()

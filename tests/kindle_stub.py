@@ -154,6 +154,8 @@ class KindleStub:
         self._screen_owner = None
         self._latest_frame = None
         self._frame_count = 0
+        self._latest_regions = None
+        self._region_count = 0
         self._renewals = 0
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -271,6 +273,10 @@ class KindleStub:
         with self._lock:
             return self._screen_owner, self._latest_frame, self._frame_count, self._renewals
 
+    def region_snapshot(self):
+        with self._lock:
+            return self._latest_regions, self._region_count
+
     def _patch_command(self, channel, command):
         # Two exact patch paths, fixed command vocabulary, no shell evaluation.
         if command == "cat /tmp/koreader-tablet-screen-ready":
@@ -320,10 +326,12 @@ class KindleStub:
                         return b"KOReader screen unavailable", 1
                     self._screen_owner = token
                     self._latest_frame = None
+                    self._latest_regions = None
                 elif "KOReader has not acknowledged screen restoration." in command:
                     if self._screen_owner == token:
                         self._screen_owner = None
                         self._latest_frame = None
+                        self._latest_regions = None
                 elif 'read -r owner instance expiry' in command:
                     if not self.screen_ready or self._screen_owner != token:
                         return b"Lease lost", 1
@@ -331,7 +339,7 @@ class KindleStub:
                 else:
                     return b"Unknown lease command", 127
             return b"", 0
-        match = re.match(r"set -eu\numask 077\nframe='/tmp/koreader-tablet-screen-frame-([0-9a-f]{32})'", command)
+        match = re.match(r"set -eu\numask 077\nframe='/tmp/koreader-tablet-screen-frame-([0-9a-f]{32})(\.regions)?'", command)
         if match:
             token = match.group(1)
             with self._lock:
@@ -345,6 +353,33 @@ class KindleStub:
                 payload.extend(data)
                 if len(payload) > 650000:
                     return b"Frame too large", 1
+            if match.group(2):
+                try:
+                    header, remaining = bytes(payload).split(b"\n", 1)
+                    serial, base, angle, gw, gh, count = header.split()
+                    gw, gh, count = map(int, (gw, gh, count))
+                    assert re.fullmatch(rb"[0-9a-f]{32}", serial)
+                    assert re.fullmatch(rb"[0-9a-f]{32}", base)
+                    assert angle in (b"0", b"90", b"180", b"270")
+                    assert 1 <= gw <= 800 and 1 <= gh <= 800 and 1 <= count <= 3
+                    last = 0
+                    for _ in range(count):
+                        info, remaining = remaining.split(b"\n", 1)
+                        seq, x, y, w, h = map(int, info.split())
+                        assert seq > last and 0 <= x and 0 <= y
+                        assert 1 <= w <= 100 and 1 <= h <= 100 and x+w <= gw and y+h <= gh
+                        assert len(remaining) >= w*h
+                        remaining = remaining[w*h:]
+                        last = seq
+                    assert not remaining
+                except (ValueError, AssertionError):
+                    return b"Invalid regional bundle", 1
+                with self._lock:
+                    if token != self._screen_owner or not self._latest_frame or base != self._latest_frame[:32]:
+                        return b"Region lacks current full frame", 1
+                    self._latest_regions = bytes(payload)
+                    self._region_count += 1
+                return b"", 0
             header, sep, pixels = payload.partition(b"\n")
             fields = header.split()
             if (not sep or len(fields) != 4 or not re.fullmatch(rb"[0-9a-f]{32}", fields[0])
@@ -360,6 +395,7 @@ class KindleStub:
                 if token != self._screen_owner:
                     return b"Lease lost", 1
                 self._latest_frame = bytes(payload)
+                self._latest_regions = None
                 self._frame_count += 1
             return b"", 0
         clear = re.match(r"rm -f '/tmp/koreader-tablet-screen-frame-([0-9a-f]{32})'", command)
@@ -367,6 +403,7 @@ class KindleStub:
             with self._lock:
                 if clear.group(1) == self._screen_owner:
                     self._latest_frame = None
+                    self._latest_regions = None
             return b"", 0
         return None
 

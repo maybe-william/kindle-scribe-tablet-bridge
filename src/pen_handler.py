@@ -30,6 +30,7 @@ class TabletHandler:
         self._build(0)
         self._calibration = None
         self._reference = ReferencePenState()
+        self._reference_position = None
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._position = None
@@ -50,6 +51,11 @@ class TabletHandler:
         with self._lock:
             return self._reference
 
+    def reference_position(self):
+        """Last successfully dispatched near-pen position and its mapping."""
+        with self._lock:
+            return self._reference_position
+
     def reference_wake_event(self):
         return self._wake
 
@@ -66,6 +72,8 @@ class TabletHandler:
 
     def _release_output(self):
         """Try every outstanding release, even if one native call fails."""
+        with self._lock:
+            self._reference_position = None
         if self._position is None:
             return
         x, y = self._position
@@ -123,6 +131,7 @@ class TabletHandler:
             self._release_output()
         with self._lock:
             self._calibration = new
+            self._reference_position = None
         self._wake.set()
 
     def on_pen(self, frame: PenFrame):
@@ -172,3 +181,5 @@ class TabletHandler:
             self.backend.move(x, y, pressure, tx, ty, frame.eraser)
         if not touching:
             self._contact(False)
+        with self._lock:
+            self._reference_position = (c, x, y)
