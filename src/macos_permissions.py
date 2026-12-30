@@ -104,7 +104,7 @@ def _require(preflight, request, name, instructions, *, prompt):
     raise MacPermissionError(
         f"macOS {name} permission is not granted to this running app.\n\n"
         f"{instructions}\n\n"
-        "If Kindle Tablet is already enabled, quit the app, remove its old "
+        "If ScribeTabletBridge is already enabled, quit the app, remove its old "
         "permission entry, add the current .app bundle, and reopen it."
     )
 
@@ -114,16 +114,16 @@ def require_accessibility(*, prompt=True):
     preflight, request = _accessibility_functions()
     _require(preflight, request, "Accessibility",
              "In System Settings → Privacy & Security → Accessibility, "
-             "allow Kindle Tablet (or the terminal when running the CLI), "
-             "then retry Connect.",
+             "allow ScribeTabletBridge (or the terminal when running the CLI), "
+             "then restart the terminal or app and reconnect.",
              prompt=prompt)
 
 
 def require_screen_recording(*, prompt=True):
-    """Required only when the user chooses to mirror the computer screen."""
+    """Required for the mirrored drawing session."""
     preflight, request = _screen_recording_functions()
     _require(preflight, request, "Screen Recording",
              "In System Settings → Privacy & Security → Screen & System Audio "
-             "Recording, allow Kindle Tablet, then retry Start mirroring. "
+             "Recording, allow ScribeTabletBridge, then restart the terminal or app and reconnect. "
              "macOS may require quitting and reopening the app first.",
              prompt=prompt)

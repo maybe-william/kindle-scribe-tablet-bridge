@@ -5,12 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-from src import main as cli
 from src import koreader_screen as screen
-from src.connector import KindleConnector
-from src.events import ControlCode, PenFrame
 from src.session import TabletSession
-from tests.behavior_support import ScriptedSSH, config_for, handler_for
+from tests.foundation_support import config_for
 
 
 class ScreenPatchTests(unittest.TestCase):
@@ -210,38 +207,100 @@ class ScreenPatchTests(unittest.TestCase):
             self.assertFalse(trace.exists())
             self.assertFalse(Path(str(trace) + ".pending").exists())
 
-    def test_overlay_setup_and_restore_never_touch_framework(self):
-        c = KindleConnector(config_for(), native_rotation=True)
-        c._ssh = ScriptedSSH(responses=[b'koreader-screen\n'])
-        with patch.object(cli, 'ScreenLease') as factory:
-            self.assertTrue(cli.setup_kindle_tablet_mode(c))
-            self.assertFalse(c._native_rotation)
-            factory.return_value.start.assert_called_once_with(c._ssh)
-            self.assertTrue(cli.restore_kindle(c))
-            factory.return_value.stop.assert_called_once_with(c._ssh)
-        self.assertEqual(c._ssh.commands, [cli._TABLET_MODE_PROBE])
+    def test_standalone_lua_harness(self):
+        from lupa import LuaRuntime
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            redirected = root / "publisher.lua"
+            source = screen.LUA_SOURCE
+            for old, new in ((screen.PATCH_PATH, root / "screen.lua"),
+                             (screen.REQUEST_PATH, root / "request"),
+                             (screen.ACK_PATH, root / "ack"),
+                             (screen.READY_PATH, root / "ready"),
+                             (screen.FRAME_PREFIX, root / "frame-"),
+                             ("/proc/uptime", root / "uptime"),
+                             ("/dev/urandom", root / "random")):
+                source = source.replace(old, str(new))
+            redirected.write_text(source)
+            lua = LuaRuntime()
+            lua.globals().arg = lua.table(str(redirected), str(root))
+            lua.execute(Path(__file__).with_name("koreader_screen_harness.lua").read_text())
 
-    def test_overlay_activation_failure_still_uses_overlay_cleanup(self):
-        c = KindleConnector(config_for(), native_rotation=True)
-        c._ssh = ScriptedSSH(responses=[b'koreader-screen\n'])
-        with patch.object(cli, 'ScreenLease') as factory:
-            factory.return_value.start.side_effect = RuntimeError('No acknowledgement')
-            with self.assertLogs('src', level='WARNING'):
-                self.assertFalse(cli.setup_kindle_tablet_mode(c))
-            self.assertTrue(cli.restore_kindle(c))
-            factory.return_value.stop.assert_called_once_with(c._ssh)
-        self.assertEqual(len(c._ssh.commands), 1)
-
-    def test_native_precedence_over_overlay(self):
+    def test_actual_lua_defends_startup_and_expired_lease(self):
+        from lupa import LuaRuntime
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            launcher, lua = root / 'native', root / 'screen.lua'
-            probe = cli._TABLET_MODE_PROBE.replace('/mnt/us/extensions/kindle-tablet/bin/tablet-mode.sh', str(launcher)).replace(screen.PATCH_PATH, str(lua))
-            lua.touch()
-            prefix = 'pidof() { return 1; }; '
-            self.assertEqual(subprocess.check_output(['sh', '-c', prefix + probe]), b'koreader-screen\n')
-            launcher.touch(); launcher.chmod(0o700)
-            self.assertEqual(subprocess.check_output(['sh', '-c', prefix + probe]), b'ok\n')
+            installed, request, ack, ready, uptime, random = [
+                root / name for name in ("screen.lua", "request", "ack", "ready", "uptime", "random")]
+            installed.touch()
+            uptime.write_text("1000.00 0.00\n")
+            random.write_bytes(b"c" * 16)
+            a, b = "a" * 32, "b" * 32
+            request.write_text(f"{a} {b} 1030\n")
+            ack.write_text(a)
+            lua = LuaRuntime()
+            lua.execute("""
+                shows, closes = 0, 0
+                local shown, scheduled
+                local UI = {}
+                function UI:scheduleIn(seconds, fn) scheduled = fn end
+                function tick() local fn=assert(scheduled); scheduled=nil; fn() end
+                function UI:show(widget) shows=shows+1; shown=widget end
+                function UI:close(widget) assert(shown==widget); closes=closes+1; shown=nil end
+                function UI:isWidgetShown(widget) return shown==widget end
+                local Widget = {}
+                function Widget:extend(obj) obj.__index=obj; return setmetatable(obj,{__index=self}) end
+                function Widget:new(obj) return setmetatable(obj,{__index=self}) end
+                package.loaded["ui/uimanager"]=UI
+                package.loaded["ui/widget/widget"]=Widget
+                package.loaded["ui/geometry"]={new=function(_,x) return x end}
+                package.loaded["device"]={screen={getWidth=function() return 100 end,
+                    getHeight=function() return 120 end,getRotationMode=function() return 0 end}}
+                package.loaded["ffi/blitbuffer"]={}
+                local remove=os.remove
+                function preserve_request(path)
+                    os.remove=function(p) if p==path then return nil end; return remove(p) end
+                end
+                function restore_remove() os.remove=remove end
+            """)
+            source = screen.LUA_SOURCE
+            for old, new in ((screen.PATCH_PATH, installed), (screen.REQUEST_PATH, request),
+                             (screen.ACK_PATH, ack), (screen.READY_PATH, ready),
+                             (screen.FRAME_PREFIX, root / "frame-"),
+                             ("/proc/uptime", uptime), ("/dev/urandom", random)):
+                source = source.replace(old, str(new))
+            lua.globals().preserve_request(str(request))
+            lua.execute(source)
+            lua.globals().restore_remove()
+            self.assertTrue(request.exists())
+            self.assertFalse(ack.exists())
+            tick = lua.globals().tick
+            tick()
+            self.assertEqual(lua.globals().shows, 0)
+            generation = ready.read_text().strip()
+            self.assertNotEqual(generation, b)
+            request.write_text(f"{a} {generation} 1030\n")
+            tick()
+            self.assertEqual(ack.read_text().strip(), a)
+            uptime.write_text("1005.00 0.00\n")
+            request.write_text(f"{a} {generation} 1035\n")
+            tick()
+            self.assertEqual(lua.globals().shows, 1)
+            uptime.write_text("1035.00 0.00\n")
+            tick()
+            self.assertFalse(ack.exists())
+            self.assertEqual(lua.globals().closes, 1)
+            request.write_text(f"{a} {generation} 1065\n")
+            tick()
+            self.assertFalse(ack.exists())
+            self.assertEqual(lua.globals().shows, 1)
+            request.write_text(f"{b} {generation} 1065\n")
+            tick()
+            self.assertEqual(ack.read_text().strip(), b)
+            request.unlink()
+            tick()
+            self.assertFalse(ack.exists())
+            self.assertEqual(lua.globals().closes, 2)
 
     def test_lease_protocol_start_renew_stop_and_wrong_owner(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -335,31 +394,6 @@ class ScreenPatchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'renew failed'):
             lease.renew(ssh)
         self.assertEqual(scope.__exit__.call_count, 4)
-
-    def test_session_reference_factory_uses_live_dispatched_pen_state(self):
-        handler, _ = handler_for(config_for())
-        handler.on_control(ControlCode.CTRL_ROTATION, 90)
-        session = cli.create_session(config_for(), clear_screen=True)
-        connector = session.connector
-        connector._screen_lease = Mock(token='a'*32)
-        connector._koreader_rotation = True
-        with patch.object(cli, 'ReferenceScreen') as reference:
-            self.assertIs(session._reference_factory(connector, handler),
-                          reference.return_value)
-            self.assertEqual(reference.call_args.args[1]().rotation, 90)
-            pen_state = reference.call_args.kwargs['pen_state']
-            wake = reference.call_args.kwargs['wake_event']
-            self.assertIs(wake, handler.reference_wake_event())
-            self.assertFalse(pen_state().touching)
-            wake.clear()
-            handler.on_pen(PenFrame(in_range=True, touching=True, pressure=100))
-            self.assertTrue(pen_state().touching)
-            self.assertTrue(wake.is_set())
-            wake.clear()
-            handler.on_pen(PenFrame(in_range=True))
-            self.assertFalse(pen_state().touching)
-            self.assertEqual(pen_state().lift_count, 1)
-            self.assertTrue(wake.is_set())
 
     def test_owner_heartbeat_failure_requests_stop(self):
         c = Mock()

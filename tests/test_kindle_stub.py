@@ -1,15 +1,8 @@
-"""Tests for the independent simulator and the unmodified desktop pipeline."""
-import gc
-import importlib.util
+"""Tests for the independent simulator and recording backend."""
 import struct
-import subprocess
-import sys
-import tempfile
 import unittest
-from pathlib import Path
 
-from tests.kindle_stub import (CAPS, DEVICE, HOST, PASSWORD, USER, Digitizer,
-                               KindleStub, fragments, route_command)
+from tests.kindle_stub import DEVICE, Digitizer, fragments, route_command
 from tests.recording_backend import RecordingBackend
 
 
@@ -62,9 +55,9 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual(route_command('cat ' + DEVICE + '; echo oops')[2], 127)
         self.assertEqual(route_command('rm -rf /')[2], 127)
         caps = route_command('for axis in 00 01 18 1a 1b; do '
-                             'absfile="/sys/class/input/event2/device/abs_${axis}"; done')
-        self.assertEqual(caps, (False, b'00:0:15725\n01:0:20966\n18:0:4095\n'
-                                      b'1a:-90:90\n1b:-90:90\n', 0))
+                             'axis_file="/sys/class/input/event2/device/abs_$axis"; done')
+        self.assertEqual(caps, (False, b'00:0 15725\n01:0 20966\n18:0 4095\n'
+                                      b'1a:-90 90\n1b:-90 90\n', 0))
 
     def test_recording_receiver(self):
         receiver = RecordingBackend()
@@ -74,70 +67,6 @@ class SimulatorTests(unittest.TestCase):
         self.assertEqual([c.name for c in calls], ['pen_down', 'pen_up'])
         self.assertEqual(calls[0].args, (2, 3, .5, -.1, .2, False))
         self.assertLessEqual(calls[0].time_ns, calls[1].time_ns)
-
-
-@unittest.skipUnless(importlib.util.find_spec('paramiko'), 'install Paramiko to run SSH tests')
-class PipelineTests(unittest.TestCase):
-    def test_real_cli_discovers_devices(self):
-        with KindleStub() as stub, tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run([
-                sys.executable, '-m', 'src.main', '--host', HOST,
-                '--port', str(stub.port), '--user', USER, '--password', PASSWORD,
-                '--config', str(Path(tmp) / 'absent.json'), '--mode', 'ssh', '--list-devices',
-            ], capture_output=True, text=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(DEVICE, result.stdout)
-            self.assertIn('Wacom Digitizer', result.stdout)
-        self.assertFalse(stub.errors, stub.errors)
-
-    def test_paced_stroke_through_production_handler(self):
-        from src.config import Config
-        from src.connector import KindleConnector
-        # main.py disables GC at import time. Restore the test process setting.
-        gc_enabled = gc.isenabled()
-        try:
-            from src.main import TabletHandler
-        finally:
-            if gc_enabled:
-                gc.enable()
-        with KindleStub() as stub:
-            config = Config()
-            config.kindle.host = HOST
-            config.kindle.port = stub.port
-            config.kindle.username = USER
-            config.kindle.password = PASSWORD
-            config.mode = 'ssh'
-            receiver = RecordingBackend()
-            connector = KindleConnector(config)
-            try:
-                connector.connect()
-                self.assertEqual(connector.auto_detect_pen_device(), DEVICE)
-                self.assertEqual(connector.read_device_caps(DEVICE)['pressure'], CAPS['18'])
-                handler = TabletHandler(config, receiver, connector.prepare_streaming())
-                connector.on_pen, connector.on_control = handler.on_pen, handler.on_control
-                connector.start_streaming()
-                from tests.behavior_support import wait_for_session
-                wait_for_session(stub, connector)
-                reports = list(Digitizer().stroke(steps=3))
-                # Wait for each report to reach the receiver. This establishes
-                # a smoke baseline, deliberately not a batching regression test.
-                for i, report in enumerate(reports, 1):
-                    stub.send(report, chunk_sizes=(1, 7, 19))
-                    receiver.wait_for_count(i)
-                calls = receiver.calls
-                self.assertEqual([c.name for c in calls], [
-                    'move', 'pen_down', 'move', 'move', 'move', 'pen_up', 'pen_leave'])
-                self.assertAlmostEqual(calls[1].args[2], (400 / 4095) ** .7)
-                self.assertAlmostEqual(calls[2].args[3], -12 / 90)
-                self.assertAlmostEqual(calls[2].args[4], 17 / 90)
-                self.assertFalse(stub.errors, stub.errors)
-            finally:
-                stub.end_stream()
-                workers = tuple(connector._threads)
-                connector.stop()
-                from tests.behavior_support import join_workers
-                join_workers(workers)
-        self.assertFalse(stub.errors, stub.errors)
 
 
 if __name__ == '__main__':

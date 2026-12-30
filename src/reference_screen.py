@@ -41,7 +41,7 @@ def capture_primary():
     from PIL import Image, ImageGrab
     if sys.platform == "darwin":
         from Quartz import CGMainDisplayID, CGDisplayBounds
-        # The GUI requests authorization when Start is pressed. A periodic
+        # The controller requests authorization before the session. A periodic
         # capture never opens another system prompt on its background thread.
         require_screen_recording(prompt=False)
         bounds = CGDisplayBounds(CGMainDisplayID())
@@ -142,7 +142,13 @@ class FrameTransport:
         with transport.open_session(timeout=IO_TIMEOUT) as channel:
             channel.settimeout(0.25)
             channel.set_combine_stderr(True)
-            channel.exec_command(command)
+            timer = threading.Timer(IO_TIMEOUT, channel.close)
+            timer.daemon = True
+            timer.start()
+            try:
+                channel.exec_command(command)
+            finally:
+                timer.cancel()
             deadline = time.monotonic() + IO_TIMEOUT
             offset = 0
             while offset < len(payload):
@@ -169,6 +175,8 @@ class FrameTransport:
                 time.sleep(0.025)
             while channel.recv_ready():
                 receive_status()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Screenshot command diagnostic timed out")
             if channel.recv_exit_status() != 0:
                 raise RuntimeError("Kindle rejected the screenshot command")
             return bytes(output)

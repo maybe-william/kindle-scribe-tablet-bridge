@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+import threading
 import uuid
 
 from .koreader_patch import _change_patch
@@ -402,7 +403,13 @@ class ScreenLease:
         with transport.open_session(timeout=COMMAND_TIMEOUT) as channel:
             channel.settimeout(COMMAND_TIMEOUT)
             channel.set_combine_stderr(True)
-            channel.exec_command(_command(self.token, action))
+            timer = threading.Timer(COMMAND_TIMEOUT, channel.close)
+            timer.daemon = True
+            timer.start()
+            try:
+                channel.exec_command(_command(self.token, action))
+            finally:
+                timer.cancel()
             # Fixed commands produce only a short diagnostic. Poll for exit to
             # bound the wait even if a server fails to deliver an exit status.
             deadline = time.monotonic() + COMMAND_TIMEOUT
@@ -410,9 +417,13 @@ class ScreenLease:
             while True:
                 if channel.recv_ready():
                     output.extend(channel.recv(4096))
+                    if len(output) > 65536:
+                        raise RuntimeError("KOReader screen command exceeded diagnostic limit")
                 if channel.exit_status_ready():
                     while channel.recv_ready():
                         output.extend(channel.recv(4096))
+                        if len(output) > 65536 or time.monotonic() >= deadline:
+                            raise RuntimeError("KOReader screen command exceeded diagnostic/time limit")
                     if channel.recv_exit_status() != 0:
                         raise RuntimeError(output.decode(errors="replace").strip() or
                                            f"KOReader screen {action} failed")

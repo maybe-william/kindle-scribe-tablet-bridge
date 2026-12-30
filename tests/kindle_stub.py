@@ -13,6 +13,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 HOST = "127.0.0.1"
 USER = "root"
@@ -24,27 +25,10 @@ CAPS = {"00": (0, 15725), "01": (0, 20966), "18": (0, 4095),
         "1a": (-90, 90), "1b": (-90, 90)}
 DEVICES = b"event0:gpio-keys\nevent1:touchscreen\nevent2:Wacom Digitizer\n"
 EOF = object()
-ROTATION_COMMAND = 'touch /tmp/tablet-rotation && tail -n 1 -f /tmp/tablet-rotation'
-SHORTCUT_COMMAND = '> /tmp/tablet-shortcut && tail -f /tmp/tablet-shortcut'
-KOREADER_COMMAND = (
-    'while [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ]; do '
-    'angle=$(cat /tmp/koreader-rotation 2>/dev/null) || angle=; '
-    "printf '%s\\n' \"$angle\" || exit; sleep 1; done"
-)
-ROTATION_PROBE = (
-    'if [ -f /mnt/us/koreader/patches/2-tablet-rotation.lua ] && '
-    '[ -f /tmp/koreader-rotation ] && ! pidof tablet-ui >/dev/null 2>&1; then '
-    "printf 'koreader:'; cat /tmp/koreader-rotation 2>/dev/null; "
-    'else cat /tmp/tablet-rotation 2>/dev/null | tail -n1; fi'
-)
-# Independent vocabulary for the new KOReader-only connector. The old
-# constants remain for historical tests until their contracts are migrated.
 KO_READER_ROTATION_READ = (
     'test -f /mnt/us/koreader/patches/2-tablet-rotation.lua && '
     'cat /tmp/koreader-rotation'
 )
-MONITOR_COMMANDS = {ROTATION_COMMAND: 'rotation', KOREADER_COMMAND: 'rotation',
-                    SHORTCUT_COMMAND: 'shortcut'}
 
 
 @dataclass(frozen=True)
@@ -140,14 +124,8 @@ def route_command(command):
     command is never evaluated, even for malformed or hostile input.
     """
     command = " ".join(command.split())
-    if (re.fullmatch(r'for dev in /sys/class/input/event\*/device; do .* done', command)
-            or re.fullmatch(r'for entry in /sys/class/input/event\*; do .* done', command)):
+    if re.fullmatch(r'for entry in /sys/class/input/event\*; do .* done', command):
         return False, DEVICES, 0
-    if (command.startswith('for axis in 00 01 18 1a 1b; do ')
-            and '/sys/class/input/event2/device/abs_' in command
-            and command.endswith('done')):
-        payload = ''.join(f'{axis}:{lo}:{hi}\n' for axis, (lo, hi) in CAPS.items())
-        return False, payload.encode(), 0
     if command == KO_READER_ROTATION_READ:
         return False, b'', 1  # Instance supplies real simulated rotation.
     if (command.startswith('for axis in 00 01 18 1a 1b; do ')
@@ -156,14 +134,8 @@ def route_command(command):
         # Model the raw sysfs bounds; absent axes are allowed.
         return False, ''.join(f'{axis}:{lo} {hi}\n'
                               for axis, (lo, hi) in CAPS.items()).encode(), 0
-    if command in (ROTATION_PROBE, "cat /tmp/tablet-rotation 2>/dev/null | tail -n1"):
-        return False, b'', 0
-    if command in MONITOR_COMMANDS:
-        return True, b'', 0
     if command == f'cat {DEVICE}':
         return True, b'', 0
-    if command == "pkill -f 'tail.*tablet-rotation' 2>/dev/null; pkill -f 'tail.*tablet-shortcut' 2>/dev/null":
-        return False, b'', 0
     return False, b'Unsupported emulator command\n', 127
 
 
@@ -173,16 +145,19 @@ class KindleStub:
     A scenario producer waits for subscription then sends bytes explicitly.
     Bind only to loopback, use an ephemeral host key, and never open a shell.
     """
-    def __init__(self, port=0, *, koreader_angle=None):
+    def __init__(self, port=0, *, koreader_angle=None, screen_ready=True):
         self.port = port
         self.koreader_angle = koreader_angle
+        self.screen_ready = screen_ready
+        self._screen_owner = None
+        self._latest_frame = None
+        self._frame_count = 0
+        self._renewals = 0
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._lock = threading.Lock()
         self._stream = None
         self._outbox = None
-        self._monitors = {}
-        self._monitor_ready = {name: threading.Event() for name in MONITOR_COMMANDS.values()}
         self._listener = None
         self._transports = []
         self._workers = []
@@ -287,6 +262,74 @@ class KindleStub:
             with self._lock:
                 self._transports.remove(transport)
 
+    def screen_snapshot(self):
+        """Model the remote screen's ownership and one published frame slot."""
+        with self._lock:
+            return self._screen_owner, self._latest_frame, self._frame_count, self._renewals
+
+    def _screen_command(self, channel, command):
+        # Match the screen protocol's vocabulary; do not execute supplied shell.
+        if command.startswith("set -eu\nrequest=/tmp/koreader-tablet-screen-request\n"):
+            match = re.search(r"^token=([0-9a-f]{32})$", command, re.M)
+            if not match:
+                return b"Invalid token", 1
+            token = match.group(1)
+            with self._lock:
+                if "Another KOReader screen session is active." in command:
+                    if not self.screen_ready or self._screen_owner is not None:
+                        return b"KOReader screen unavailable", 1
+                    self._screen_owner = token
+                    self._latest_frame = None
+                elif "KOReader has not acknowledged screen restoration." in command:
+                    if self._screen_owner == token:
+                        self._screen_owner = None
+                        self._latest_frame = None
+                elif 'read -r owner instance expiry' in command:
+                    if not self.screen_ready or self._screen_owner != token:
+                        return b"Lease lost", 1
+                    self._renewals += 1
+                else:
+                    return b"Unknown lease command", 127
+            return b"", 0
+        match = re.match(r"set -eu\numask 077\nframe='/tmp/koreader-tablet-screen-frame-([0-9a-f]{32})'", command)
+        if match:
+            token = match.group(1)
+            with self._lock:
+                if token != self._screen_owner:
+                    return b"No active screen", 1
+            payload = bytearray()
+            while True:
+                data = channel.recv(32768)
+                if not data:
+                    break
+                payload.extend(data)
+                if len(payload) > 650000:
+                    return b"Frame too large", 1
+            header, sep, pixels = payload.partition(b"\n")
+            fields = header.split()
+            if (not sep or len(fields) != 4 or not re.fullmatch(rb"[0-9a-f]{32}", fields[0])
+                    or fields[1] not in (b"0", b"90", b"180", b"270")):
+                return b"Invalid frame", 1
+            try:
+                w, h = int(fields[2]), int(fields[3])
+            except ValueError:
+                return b"Invalid frame", 1
+            if not (1 <= w <= 800 and 1 <= h <= 800 and len(pixels) == w*h):
+                return b"Invalid frame", 1
+            with self._lock:
+                if token != self._screen_owner:
+                    return b"Lease lost", 1
+                self._latest_frame = bytes(payload)
+                self._frame_count += 1
+            return b"", 0
+        clear = re.match(r"rm -f '/tmp/koreader-tablet-screen-frame-([0-9a-f]{32})'", command)
+        if clear:
+            with self._lock:
+                if clear.group(1) == self._screen_owner:
+                    self._latest_frame = None
+            return b"", 0
+        return None
+
     def _execute(self, channel, command):
         with self._lock:
             self._commands.append(command)
@@ -298,21 +341,16 @@ class KindleStub:
                 response, status = f'{angle}\n'.encode(), 0
             else:
                 response, status = b'Rotation publisher unavailable\n', 1
-        if command == ROTATION_PROBE and self.koreader_angle is not None:
-            response = f'koreader:{self.koreader_angle}\n'.encode()
         outbox = None
-        monitor = MONITOR_COMMANDS.get(" ".join(command.split()))
         try:
             channel.settimeout(2)
+            screen = self._screen_command(channel, command)
+            if screen is not None:
+                stream = False
+                response, status = screen
             if stream:
                 with self._lock:
-                    if monitor:
-                        if monitor in self._monitors:
-                            status, response = 1, b'Monitor already subscribed\n'
-                        else:
-                            outbox = self._monitors[monitor] = queue.Queue()
-                            self._monitor_ready[monitor].set()
-                    elif self._stream is not None:
+                    if self._stream is not None:
                         status, response = 1, b'Digitizer already subscribed\n'
                     else:
                         self._stream = channel
@@ -350,11 +388,7 @@ class KindleStub:
             finally:
                 if outbox is not None:
                     with self._lock:
-                        if monitor:
-                            if self._monitors.get(monitor) is outbox:
-                                del self._monitors[monitor]
-                                self._monitor_ready[monitor].clear()
-                        elif self._outbox is outbox:
+                        if self._outbox is outbox:
                             self._stream = self._outbox = None
                             self._ready.clear()
 
@@ -368,19 +402,6 @@ class KindleStub:
     def set_rotation(self, angle):
         with self._lock:
             self.koreader_angle = angle
-
-    def wait_for_monitors(self, timeout=5):
-        deadline = time.monotonic() + timeout
-        for name, ready in self._monitor_ready.items():
-            if not ready.wait(max(0, deadline - time.monotonic())):
-                raise TimeoutError(f'no {name} subscription')
-
-    def send_monitor(self, name, data):
-        with self._lock:
-            outbox = self._monitors.get(name)
-        if outbox is None:
-            raise RuntimeError(f'no active {name} subscription')
-        outbox.put(bytes(data))
 
     def wait_for_stream(self, timeout=5):
         if not self._ready.wait(timeout):
@@ -430,11 +451,14 @@ def main():
     parser.add_argument('--port', type=int, default=2222)
     parser.add_argument('--interval', type=float, default=0.025,
                         help='seconds between digitizer reports')
+    parser.add_argument('--known-hosts', type=Path, help='write the ephemeral test host key')
     parser.add_argument('--burst', action='store_true', help='send whole strokes as one write')
     args = parser.parse_args()
     if args.interval < 0:
         parser.error('--interval must be nonnegative')
-    with KindleStub(args.port) as stub:
+    with KindleStub(args.port, koreader_angle=0) as stub:
+        if args.known_hosts:
+            stub.write_known_hosts(args.known_hosts)
         print(f'Simulated Kindle: {HOST}:{stub.port}, user={USER}, password={PASSWORD}', flush=True)
         print('Waiting for digitizer subscription; Ctrl+C to exit.', flush=True)
         digitizer = Digitizer()

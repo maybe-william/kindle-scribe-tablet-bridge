@@ -12,12 +12,11 @@ from PIL import Image
 from src.calibration import Calibration, DeviceCapabilities
 from src.config import TabletConfig
 from src.events import ControlCode, PenFrame
-from src.main import TabletHandler
 from src.reference_screen import (CACHE_INTERVAL, MIN_REFRESH_INTERVAL, PEN_LIFT_DELAY,
                                            ReferenceScreen, encode_frame, frame_command)
 from src.koreader_screen import ACK_PATH, FRAME_PREFIX
 from src.session import TabletSession
-from tests.behavior_support import config_for, handler_for
+from tests.foundation_support import config_for, handler_for
 
 
 class ReferenceGeometryTests(unittest.TestCase):
@@ -51,13 +50,14 @@ class ReferenceGeometryTests(unittest.TestCase):
         self.assertIsNone(handler.reference_calibration())
         for angle in (270, 90, 0, 180):
             handler.on_control(ControlCode.CTRL_ROTATION, angle)
-            self.assertIs(handler.reference_calibration(), handler._calibration)
+            self.assertIsNotNone(handler.reference_calibration())
             self.assertEqual(handler.reference_calibration().rotation, angle)
 
 
 class ReferencePenTests(unittest.TestCase):
     def test_only_contact_edges_change_reference_pen_state(self):
         handler, backend = handler_for(config_for())
+        handler.on_control(ControlCode.CTRL_ROTATION, 0)
         hover = PenFrame(in_range=True, x=100, y=200)
         down = PenFrame(in_range=True, touching=True, x=100, y=200, pressure=100)
         initial = handler.reference_pen_state()
@@ -462,7 +462,7 @@ class ReferenceWorkerTests(unittest.TestCase):
             release.set()
             worker.close()
 
-    def test_capture_error_is_not_a_session_failure(self):
+    def test_capture_error_is_reported_by_reference_worker(self):
         handler, _ = handler_for(config_for())
         handler.on_control(ControlCode.CTRL_ROTATION, 0)
         transport = Mock()

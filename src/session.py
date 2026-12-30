@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable
 
 from .input_backend import InputBackend
@@ -61,6 +62,14 @@ class TabletSession:
         self._connected = True
         if self._stop_requested.is_set():
             return False
+        # Validate the backend, hardware ranges and initial KOReader rotation
+        # before requesting a visible takeover. Failure before this point does
+        # not touch the reader's screen.
+        backend = self._backend_factory()
+        capabilities = self.connector.prepare_streaming()
+        handler = self._handler_factory(self.config, backend, capabilities)
+        if self._stop_requested.is_set():
+            return False
         # Mark restoration necessary BEFORE issuing a potentially partial setup.
         if self._clear_screen:
             self._restore_pending = True
@@ -68,9 +77,6 @@ class TabletSession:
                 raise RuntimeError("Could not request Kindle tablet mode")
         if self._stop_requested.is_set():
             return False
-        backend = self._backend_factory()
-        capabilities = self.connector.prepare_streaming()
-        handler = self._handler_factory(self.config, backend, capabilities)
         self.connector.on_pen = handler.on_pen
         self.connector.on_control = handler.on_control
         self.connector.on_failure = self._failed
@@ -96,14 +102,25 @@ class TabletSession:
 
     def wait(self):
         self._check_owner()
-        if self._heartbeat is None:
-            self._stop_requested.wait()
-            return
-        while not self._stop_requested.wait(self._heartbeat_interval):
-            try:
-                self._heartbeat()
-            except Exception as exc:
-                self._failed(f"Tablet screen heartbeat failed: {exc}")
+        next_heartbeat = time.monotonic() + self._heartbeat_interval
+        while not self._stop_requested.is_set():
+            if self._reference is not None:
+                state, error = self._reference.status()
+                if state == "error":
+                    self._failed(f"Screen mirroring failed: {error}")
+                    break
+            now = time.monotonic()
+            if self._heartbeat is not None and now >= next_heartbeat:
+                try:
+                    self._heartbeat()
+                except Exception as exc:
+                    self._failed(f"Tablet screen heartbeat failed: {exc}")
+                    break
+                next_heartbeat = time.monotonic() + self._heartbeat_interval
+            delay = max(0, next_heartbeat - time.monotonic()) if self._heartbeat else None
+            if self._reference is not None:
+                delay = 0.2 if delay is None else min(delay, 0.2)
+            self._stop_requested.wait(delay)
 
     def failures(self):
         """Controller collects worker reports, including final-release errors."""
@@ -132,8 +149,11 @@ class TabletSession:
                             self._failures.put(f"Screen mirroring cleanup failed: {exc}")
                     if self._restore_pending:
                         self._restore_pending = False
-                        if self._restore(self.connector) is False:
-                            self._failures.put("Kindle UI restoration could not be confirmed")
+                        try:
+                            if self._restore(self.connector) is False:
+                                self._failures.put("Kindle UI restoration could not be confirmed")
+                        except Exception as exc:
+                            self._failures.put(f"Kindle UI restoration could not be confirmed: {exc}; lease will expire")
                 finally:
                     self.connector.stop()
                     self._connected = False

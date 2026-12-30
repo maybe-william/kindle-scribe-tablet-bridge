@@ -95,51 +95,5 @@ class PermissionTests(unittest.TestCase):
         capture.assert_not_called()
 
 
-class GUIPermissionTests(unittest.TestCase):
-    def test_mirror_denial_does_not_start_worker_and_stop_never_prompts(self):
-        # No Tk window is created; call the actual GUI handler on a narrow mock.
-        from src import gui
-        app = Mock()
-        app._running = True
-        app._session.reference_status.return_value = ("idle", "")
-        with patch.object(gui.sys, "platform", "darwin"), \
-                patch.object(gui, "require_screen_recording",
-                             side_effect=permissions.MacPermissionError("denied")) as require, \
-                patch.object(gui.messagebox, "showwarning") as warning:
-            gui.KindleTabletApp._request_reference(app, True)
-            require.assert_called_once_with()
-            warning.assert_called_once()
-            app._session.request_reference.assert_not_called()
-            gui.KindleTabletApp._request_reference(app, False)
-            app._session.request_reference.assert_called_once_with(False)
-            require.assert_called_once_with()
-
-    def test_mirror_grant_starts_existing_session(self):
-        from src import gui
-        app = Mock()
-        app._running = True
-        app._session.reference_status.return_value = ("idle", "")
-        with patch.object(gui.sys, "platform", "darwin"), \
-                patch.object(gui, "require_screen_recording") as require:
-            gui.KindleTabletApp._request_reference(app, True)
-        require.assert_called_once_with()
-        app._session.request_reference.assert_called_once_with(True)
-
-    def test_connect_denial_before_acquiring_ssh(self):
-        from src import gui
-        app = Mock()
-        app._session = None
-        app._patch_busy = False
-        app._collect_config.return_value.kindle.host = "kindle"
-        with patch.object(gui.sys, "platform", "darwin"), \
-                patch.object(gui, "require_accessibility",
-                             side_effect=permissions.MacPermissionError("denied")) as require, \
-                patch.object(gui.messagebox, "showwarning"), \
-                patch.object(gui, "create_session") as create:
-            gui.KindleTabletApp._do_connect(app)
-        require.assert_called_once_with()
-        create.assert_not_called()
-
-
 if __name__ == "__main__":
     unittest.main()

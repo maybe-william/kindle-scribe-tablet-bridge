@@ -23,11 +23,11 @@ local Screen = {getWidth = function() return w end, getHeight = function() retur
                 getRotationMode = function() return rotation end}
 local shown, scheduled, shows, closes, dirty = nil, nil, 0, 0, 0
 local UI = {}
-function UI:scheduleIn(seconds, fn) assert(seconds == 1); scheduled = fn end
+function UI:scheduleIn(seconds, fn) assert(seconds == (shown and 0.25 or 1)); scheduled = fn end
 function UI:show(widget, mode) assert(mode == "full"); shown = widget; shows = shows + 1 end
 function UI:close(widget, mode) assert(widget == shown and mode == "full"); shown = nil; closes = closes + 1 end
 function UI:isWidgetShown(widget) return widget == shown end
-function UI:setDirty(widget, mode) assert(widget == shown and mode == "full"); dirty = dirty + 1 end
+function UI:setDirty(widget, mode) assert(widget == shown and (mode == "ui" or mode == "full")); dirty = dirty + 1 end
 local Widget = {}
 function Widget:extend(obj) obj.__index = obj; return setmetatable(obj, {__index=self}) end
 function Widget:new(obj) return setmetatable(obj, {__index=self}) end

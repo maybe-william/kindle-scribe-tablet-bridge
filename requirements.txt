@@ -1,4 +1,8 @@
-# Headless Python foundation and retained reference-screen module.
-# No native desktop input, GUI or packaging dependencies in patch 0003.
+# Headless Python foundation and V0 macOS adapter.
+# No GUI or app packaging dependencies.
 paramiko>=3.4,<6
 Pillow>=10
+# macOS input adapter and capture geometry (no GUI).
+pyobjc-framework-Quartz>=10; sys_platform == "darwin"
+# Execute the actual Lua patch in a host-side regression harness.
+lupa>=2
