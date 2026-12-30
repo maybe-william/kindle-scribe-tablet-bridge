@@ -63,3 +63,11 @@ class InputBackend(Protocol):
     def button_up(self, x: float, y: float) -> None:
         """Release the auxiliary pointer button."""
         ...
+
+    def close(self) -> None:
+        """Dispose native resources once the dispatcher has fully stopped.
+
+        Called by the session controller, including after partial startup.
+        Idempotent; no further drawing operations may follow.
+        """
+        ...

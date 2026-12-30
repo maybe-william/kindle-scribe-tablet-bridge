@@ -38,7 +38,7 @@ class ReferencePenState:
 
 def capture_primary():
     """Return an image and its bounds in the host input coordinate system."""
-    from PIL import Image, ImageGrab
+    from PIL import Image
     if sys.platform == "darwin":
         from Quartz import CGMainDisplayID, CGDisplayBounds
         # The controller requests authorization before the session. A periodic
@@ -65,9 +65,8 @@ def capture_primary():
                 raise RuntimeError(f"macOS screenshot image could not be read: {exc}") from exc
         return image, bounds.size.width, bounds.size.height
     if sys.platform == "win32":
-        import ctypes
-        image = ImageGrab.grab().convert("L")
-        return image, ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
+        from .windows_backend import capture_windows_primary
+        return capture_windows_primary()
     raise RuntimeError("Screen mirroring is supported on macOS and Windows only.")
 
 

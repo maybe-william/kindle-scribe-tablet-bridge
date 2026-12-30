@@ -18,6 +18,7 @@ class RecordingBackend:
         self.screen_width = width
         self.screen_height = height
         self.delay = delay
+        self.closed = False
         self._condition = threading.Condition()
         self._calls = []
 
@@ -61,3 +62,6 @@ class RecordingBackend:
 
     def send_shortcut(self, action):
         self._record('shortcut', action)
+
+    def close(self):
+        self.closed = True

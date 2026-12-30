@@ -22,15 +22,29 @@ log = logging.getLogger(__name__)
 
 def make_backend():
     """Select the OS adapter only at the native boundary."""
-    if sys.platform != "darwin":
-        raise RuntimeError("Native pen injection is implemented for macOS only in V0")
-    from .macos_backend import MacOSInputBackend
-    return MacOSInputBackend()
+    if sys.platform == "darwin":
+        from .macos_backend import MacOSInputBackend
+        return MacOSInputBackend()
+    if sys.platform == "win32":
+        from .windows_backend import WindowsInputBackend
+        return WindowsInputBackend()
+    raise RuntimeError(_unsupported_platform())
+
+
+def _unsupported_platform():
+    platform = "Linux" if sys.platform.startswith("linux") else sys.platform
+    return (f"Native drawing is not implemented on {platform}. "
+            "Use macOS or Windows 10 version 1809+ / Windows 11. "
+            "SSH maintenance commands remain available.")
 
 
 def check_permissions():
+    if sys.platform == "win32":
+        from .windows_backend import check_windows
+        check_windows()
+        return
     if sys.platform != "darwin":
-        raise RuntimeError("Native drawing requires macOS in V0")
+        raise RuntimeError(_unsupported_platform())
     # Request/check both independently so the first denial does not hide
     # the other required permission from the user.
     missing = []
@@ -159,7 +173,7 @@ def main(argv=None):
         if not argv:
             from .guided import run_guided
             return run_guided(args.config, check_permissions=check_permissions,
-                              run_drawing=run_drawing)
+                              run_drawing=run_drawing, platform_name=sys.platform)
         config = configured(args)
         if args.save_config:
             save_config(config, args.config)

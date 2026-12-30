@@ -144,3 +144,8 @@ class MacOSInputBackend:
                 self._near = False
         if failure:
             raise failure
+
+    def close(self):
+        # The dispatcher has already released contact and proximity. Drop the
+        # retained CoreGraphics source only after there can be no more events.
+        self._source = None

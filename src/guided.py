@@ -4,6 +4,7 @@ from __future__ import annotations
 import getpass
 from pathlib import Path
 import shlex
+import sys
 import warnings
 
 import paramiko
@@ -17,7 +18,7 @@ class _Quit(Exception):
     """The user requested exit from the terminal flow."""
 
 
-def _connection_guidance(exc, config, write):
+def _connection_guidance(exc, config, write, platform_name):
     write(f"Connection/setup failed: {exc}")
     if isinstance(exc, paramiko.BadHostKeyException):
         write("SSH host key changed. Verify the Kindle identity before updating known_hosts.")
@@ -35,8 +36,11 @@ def _connection_guidance(exc, config, write):
         write("Check that KOReader is installed at /mnt/us/koreader before retrying.")
     else:
         write("Check the Kindle address, SSH port, Wi-Fi connection and that KOReader SSH is running.")
-        write("If macOS shows a Local Network permission prompt, allow access and retry.")
-        write("If listed in System Settings > Privacy & Security > Local Network, enable the responsible app.")
+        if platform_name == "darwin":
+            write("If macOS shows a Local Network permission prompt, allow access and retry.")
+            write("If listed in System Settings > Privacy & Security > Local Network, enable the responsible app.")
+        elif platform_name == "win32":
+            write("Check Windows network reachability and any applicable firewall policy.")
 
 
 def _prompt_login(config, read, secret):
@@ -86,8 +90,10 @@ def _hidden_input(prompt):
 
 def run_guided(path, *, check_permissions, run_drawing, read_input=input,
                secret=_hidden_input, write=print, inspect=inspect_setup,
-               install=install_missing):
+               install=install_missing, platform_name=None):
     """Run the terminal flow; the drawing kernel remains unchanged."""
+    platform_name = platform_name or sys.platform
+
     def read(label, default=""):
         answer = read_input(f"{label}" + (f" [{default}]" if default else "") + ": ").strip()
         if answer.lower() == ":q":
@@ -95,7 +101,12 @@ def run_guided(path, *, check_permissions, run_drawing, read_input=input,
         return answer or default
 
     def permission_step():
-        write("Checking Accessibility and Screen Recording permissions...")
+        if platform_name == "darwin":
+            write("Checking Accessibility and Screen Recording permissions...")
+        elif platform_name == "win32":
+            write("Checking Windows pen input and desktop capture...")
+        else:
+            write("Checking platform compatibility...")
         try:
             check_permissions()
         except MacPermissionError as exc:
@@ -103,8 +114,16 @@ def run_guided(path, *, check_permissions, run_drawing, read_input=input,
             write("Open System Settings > Privacy & Security, grant the missing permissions,")
             write("then quit/restart the terminal or responsible app and run kindle-scribe-tablet-bridge again.")
             return False
+        except RuntimeError as exc:
+            write(str(exc))
+            if platform_name == "win32":
+                write("Use an unlocked Windows desktop; no macOS permission prompts are required.")
+            return False
         write("Local drawing permissions ready.")
-        write("Local Network: ordinary Terminal commands normally have access; SSH will check reachability.")
+        if platform_name == "darwin":
+            write("Local Network: ordinary Terminal commands normally have access; SSH will check reachability.")
+        elif platform_name == "win32":
+            write("Windows desktop APIs are ready; SSH will check network reachability.")
         return True
 
     write("kindle-scribe-tablet-bridge — guided tablet setup")
@@ -126,11 +145,14 @@ def run_guided(path, *, check_permissions, run_drawing, read_input=input,
                 write(str(exc))
                 write("Grant permissions and restart the terminal or app before reconnecting.")
                 return 1
+            except RuntimeError as exc:
+                write(str(exc))
+                return 1
             try:
                 write("Connecting over SSH to check KOReader (no screen takeover yet)...")
                 report = inspect(config)
             except Exception as exc:
-                _connection_guidance(exc, config, write)
+                _connection_guidance(exc, config, write, platform_name)
                 continue
             # Inspection has authenticated and closed its read-only SSH
             # connection; preserve only non-secret connection preferences.
@@ -185,6 +207,9 @@ def run_guided(path, *, check_permissions, run_drawing, read_input=input,
             except MacPermissionError as exc:
                 write(str(exc))
                 write("Grant permissions, restart the terminal or app, and run again.")
+                return 1
+            except RuntimeError as exc:
+                write(str(exc))
                 return 1
             if status == 0:
                 write("Disconnected. You can reconnect or type :q to quit.")

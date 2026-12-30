@@ -29,12 +29,12 @@ class GuidedTests(unittest.TestCase):
         self.install = Mock()
         self.secret = Mock(return_value="password-for-test-only")
 
-    def run_flow(self, answers):
+    def run_flow(self, answers, platform_name="darwin"):
         self.input = Mock(side_effect=answers)
         return run_guided(self.path, check_permissions=self.permissions,
                           run_drawing=self.drawing, read_input=self.input,
                           secret=self.secret, write=self.messages.append,
-                          inspect=self.inspect, install=self.install)
+                          inspect=self.inspect, install=self.install, platform_name=platform_name)
 
     @property
     def output(self):
@@ -61,6 +61,23 @@ class GuidedTests(unittest.TestCase):
         self.drawing.assert_not_called()
         self.assertIn("quit/restart", self.output)
         self.assertFalse(self.path.exists())
+
+    def test_windows_guided_flow_has_windows_preflight_and_no_mac_advice(self):
+        self.inspect.side_effect = [TimeoutError("network"), report()]
+        self.assertEqual(self.run_flow(["kindle", "", "", "", "", "", "", "", "y", ":q"],
+                                       platform_name="win32"), 0)
+        self.assertIn("Windows pen input and desktop capture", self.output)
+        self.assertIn("Windows network reachability", self.output)
+        self.assertNotIn("Accessibility", self.output)
+        self.assertNotIn("Local Network permission", self.output)
+        self.drawing.assert_called_once()
+
+    def test_linux_guided_flow_exits_before_asking_for_login(self):
+        self.permissions.side_effect = RuntimeError("Native drawing is not implemented on Linux")
+        self.assertEqual(self.run_flow([], platform_name="linux"), 1)
+        self.assertIn("not implemented on Linux", self.output)
+        self.input.assert_not_called()
+        self.inspect.assert_not_called()
 
     def test_permission_revoked_while_entering_credentials_prevents_ssh(self):
         self.permissions.side_effect = [None, MacPermissionError("access revoked")]

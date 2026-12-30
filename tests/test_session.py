@@ -42,6 +42,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.order[-3:],["request_stop","restore","stop"])
         self.assertEqual(self.session.failures(),["wire lost"])
         self.assertTrue(self.session.closed)
+        self.assertTrue(self.backend.closed)
 
     def test_bad_backend_does_not_take_over_kindle(self):
         self.factory.side_effect=RuntimeError("backend unavailable")
@@ -59,6 +60,7 @@ class SessionTests(unittest.TestCase):
         self.session.close()
         self.restore.assert_called_once()
         self.connector.start_streaming.assert_not_called()
+        self.assertTrue(self.backend.closed)
 
     def test_cancel_during_setup_restores_before_stream(self):
         self.setup.side_effect=lambda c: self.session.request_stop()
@@ -81,11 +83,21 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.session.close()
         self.assertFalse(self.session.closed)
+        self.assertFalse(self.backend.closed)
         self.assertTrue(callable(self.connector.on_pen))
         self.connector.stop.side_effect=None
         self.session.close()
         self.assertTrue(self.session.closed)
         self.restore.assert_called_once()
+        self.assertTrue(self.backend.closed)
+
+    def test_backend_disposed_if_preparation_fails(self):
+        self.connector.prepare_streaming.side_effect = RuntimeError("no digitizer")
+        with self.assertRaisesRegex(RuntimeError, "no digitizer"):
+            self.session.start()
+        self.session.close()
+        self.assertTrue(self.backend.closed)
+        self.setup.assert_not_called()
 
     def test_worker_cannot_close_session(self):
         self.session.start()

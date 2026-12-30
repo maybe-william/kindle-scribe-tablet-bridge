@@ -10,7 +10,7 @@ python3 scripts/test.py
 The strict runner fails on skips, unexpected failures and background thread
 exceptions. It exercises real local SSH, independently generated evdev input,
 calibration, a recording desktop backend, actual Lua executed with Lupa and
-mocked Quartz event construction. No test captures the real desktop or posts
+mocked Quartz and Windows User32 event construction. No test captures the real desktop or posts
 native input. The real Kindle and Krita are a separate manual acceptance test.
 
 The old test modules and benchmark are preserved under `historical/` for
@@ -37,7 +37,7 @@ python3 -m src.main --config /tmp/scribe-stub-profile.json --host 127.0.0.1 \
 The ordinary CLI without --list-devices can inject desktop input and capture
 your screen. Use test_pipeline for a non-injecting end-to-end simulation.
 
-## Guided terminal setup (macOS)
+## Guided terminal setup (macOS and Windows)
 
 Run without arguments to exercise the planned permission and connection flow:
 
@@ -45,8 +45,9 @@ Run without arguments to exercise the planned permission and connection flow:
 python3 -m src.main
 ```
 
-The wizard requests Accessibility and Screen Recording before the initial SSH
-connection, collects host/port/user and the password or optional private key,
+On macOS the wizard requests Accessibility and Screen Recording before SSH.
+On Windows it checks synthetic pen creation and local desktop capture instead.
+On both platforms it collects host/port/user and the password or optional private key,
 inspects both KOReader patch files without taking over the screen, and offers
 to display/install missing Lua sources. It refuses to overwrite conflicts.
 After installing, restart KOReader and re-enable SSH; only after a new check
@@ -77,3 +78,41 @@ Explicit argument-based commands below remain available.
    verify the reference updates over the drawable region. Press Ctrl-C to
    restore the reader. On lost SSH, renewal stops and the Lua lease expires
    within approximately 30 seconds (plus the next UI tick).
+
+## Manual hardware acceptance (Windows)
+
+Requires an interactive Windows 10 (version 1809 or later) or Windows 11
+desktop and Python. Use a normal PowerShell window (not an elevated prompt)
+with Krita running at normal user privilege:
+
+```powershell
+py -m pip install -r requirements.txt
+py -m src.main
+```
+
+Use the same verified SSH host key, credentials and guided KOReader installation
+flow as on macOS. In Krita, select Settings > Configure Krita > Tablet Settings
+> Windows 8+ Pointer Input (Windows Ink), then restart Krita. WinTab is not the
+interface provided by this bridge; no custom driver or additional pip package is
+required. Verify hover, pressure, tilt, eraser (if present), and lift-triggered
+mirroring. The auxiliary button generates an independent right mouse button,
+like the macOS adapter. Test disconnect/reconnect and loss of SSH. Verify
+cursor/image alignment with display scaling above 100% and a monitor to the
+left/above the primary display. Reconnect after changing the display layout.
+
+The Windows pointer injection API currently exposes 1024 pressure steps
+(0–1024 normalized), not physical pen barrel twist. Only the primary display
+is drawable, and the actual Windows Ink/Krita integration still needs manual
+validation. Normal privilege and an unlocked interactive desktop are assumed;
+secure desktops and higher-integrity apps may reject injection or capture.
+There is no attempt to bypass Windows restrictions.
+
+For a Windows-native regression subset (no Unix shell needed):
+
+```powershell
+py scripts/test.py tests.test_windows_backend tests.test_cli tests.test_guided tests.test_session -v
+```
+
+The full strict suite also exercises POSIX shell scripts; run that suite on
+macOS or Linux. Linux can run SSH maintenance / tests but does not yet have
+native pen injection or screen mirroring, so drawing is explicitly refused.

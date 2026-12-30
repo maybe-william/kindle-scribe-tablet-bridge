@@ -52,6 +52,36 @@ class CLITests(unittest.TestCase):
                 main.run_drawing(Config())
             create.assert_not_called()
 
+    def test_platform_autodetection_windows_uses_only_windows_backend(self):
+        from src import windows_backend, reference_screen
+        with patch.object(main.sys, "platform", "win32"), \
+                patch.object(windows_backend, "check_windows") as preflight, \
+                patch.object(windows_backend, "WindowsInputBackend") as backend, \
+                patch.object(windows_backend, "capture_windows_primary") as capture, \
+                patch.object(main, "require_accessibility") as access, \
+                patch.object(main, "require_screen_recording") as screen:
+            main.check_permissions()
+            self.assertIs(main.make_backend(), backend.return_value)
+            self.assertIs(reference_screen.capture_primary(), capture.return_value)
+        preflight.assert_called_once_with()
+        access.assert_not_called()
+        screen.assert_not_called()
+
+    def test_platform_autodetection_mac_uses_mac_backend(self):
+        from src import macos_backend
+        with patch.object(main.sys, "platform", "darwin"), \
+                patch.object(macos_backend, "MacOSInputBackend") as backend:
+            self.assertIs(main.make_backend(), backend.return_value)
+
+    def test_linux_drawing_refused_before_ssh_but_maintenance_allowed(self):
+        with patch.object(main.sys, "platform", "linux"), \
+                patch.object(main, "create_session") as create:
+            with self.assertRaisesRegex(RuntimeError, "Linux.*SSH maintenance"):
+                main.run_drawing(Config())
+            create.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "Linux"):
+                main.make_backend()
+
     def test_install_both_patches_without_opening_drawing_backend(self):
         with tempfile.TemporaryDirectory() as d, \
                 patch.object(main,"change_rotation_patch",return_value="rotation installed") as rotation, \

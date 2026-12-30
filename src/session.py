@@ -30,6 +30,7 @@ class TabletSession:
         self._heartbeat_interval = heartbeat_interval
         self._reference_factory = reference_factory
         self._reference = None
+        self._backend = None
         self._stop_requested = threading.Event()
         self._failures = queue.Queue()
         self._owner = None
@@ -65,9 +66,9 @@ class TabletSession:
         # Validate the backend, hardware ranges and initial KOReader rotation
         # before requesting a visible takeover. Failure before this point does
         # not touch the reader's screen.
-        backend = self._backend_factory()
+        self._backend = self._backend_factory()
         capabilities = self.connector.prepare_streaming()
-        handler = self._handler_factory(self.config, backend, capabilities)
+        handler = self._handler_factory(self.config, self._backend, capabilities)
         if self._stop_requested.is_set():
             return False
         # Mark restoration necessary BEFORE issuing a potentially partial setup.
@@ -160,6 +161,13 @@ class TabletSession:
         finally:
             # Never claim closed or clear callbacks if a worker is still alive.
             if not self._connected:
+                if self._backend is not None:
+                    try:
+                        self._backend.close()
+                    except Exception as exc:
+                        self._failures.put(f"Native input cleanup failed: {exc}")
+                    finally:
+                        self._backend = None
                 self.connector.on_pen = None
                 self.connector.on_control = None
                 self.connector.on_failure = None
