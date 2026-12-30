@@ -1,0 +1,1 @@
+"""ScribeTabletBridge application modules."""

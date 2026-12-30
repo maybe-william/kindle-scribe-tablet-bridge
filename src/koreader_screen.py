@@ -1,0 +1,433 @@
+"""KOReader-owned drawing surface and optional screenshot reference."""
+from __future__ import annotations
+
+import logging
+import re
+import time
+import uuid
+
+from .koreader_patch import _change_patch
+from .config import KindleConfig
+
+PATCH_PATH = "/mnt/us/koreader/patches/2-tablet-screen.lua"
+REQUEST_PATH = "/tmp/koreader-tablet-screen-request"
+ACK_PATH = "/tmp/koreader-tablet-screen-active"
+READY_PATH = "/tmp/koreader-tablet-screen-ready"
+FRAME_PREFIX = "/tmp/koreader-tablet-screen-frame-"
+LEASE_SECONDS = 30
+RENEW_SECONDS = 5
+COMMAND_TIMEOUT = 10
+log = logging.getLogger(__name__)
+
+# Poll on KOReader's existing UI thread. A modal consumes local gestures;
+# it never exclusively grabs an evdev device or stops firmware services.
+LUA_SOURCE = r'''local UIManager = require("ui/uimanager")
+local Widget = require("ui/widget/widget")
+local Geom = require("ui/geometry")
+local Screen = require("device").screen
+local BB = require("ffi/blitbuffer")
+
+local patch = "/mnt/us/koreader/patches/2-tablet-screen.lua"
+local request = "/tmp/koreader-tablet-screen-request"
+local ack = "/tmp/koreader-tablet-screen-active"
+local ready = "/tmp/koreader-tablet-screen-ready"
+local frame_prefix = "/tmp/koreader-tablet-screen-frame-"
+local full_refresh_every = 20 -- Limit ghosting without flashing on every frame.
+local active_poll_seconds = 0.25
+local overlay, token, generation, retired
+local reportRender
+local Blank = Widget:extend{modal = true, covers_fullscreen = true}
+
+function Blank:paintTo(bb, x, y)
+    bb:paintRect(x, y, Screen:getWidth(), Screen:getHeight(), BB.COLOR_WHITE)
+    if self.image then
+        bb:blitFrom(self.image, x, y, 0, 0, self.dimen.w, self.dimen.h)
+        if self.loaded_serial and self.painted_serial ~= self.loaded_serial then
+            self.painted_serial = self.loaded_serial
+            self.painted_count = (self.painted_count or 0) + 1
+            if reportRender then reportRender(self, "painted") end
+        end
+    end
+end
+
+local function clearImage(widget)
+    if widget.image then
+        widget.image:free()
+        widget.image = nil
+        widget.frame_header = nil
+        return true
+    end
+    widget.frame_header = nil
+    return false
+end
+
+local function loadFrame(widget, id)
+    local f = io.open(frame_prefix .. id, "rb")
+    if not f then return clearImage(widget) end
+    local header = f:read("*l") or ""
+    local serial, angle, w, h = header:match("^([0-9a-f]+) (%d+) (%d+) (%d+)$")
+    angle, w, h = tonumber(angle), tonumber(w), tonumber(h)
+    -- The desktop's angle convention is reversed from KOReader's.
+    local rotation = (-Screen:getRotationMode() * 90) % 360
+    if not serial or #serial ~= 32 or angle ~= rotation or
+            not w or not h or w < 1 or h < 1 or w > 800 or h > 800 then
+        f:close()
+        return clearImage(widget)
+    end
+    if header == widget.frame_header then
+        f:close()
+        return false
+    end
+    local pixels = f:read(w * h + 1)
+    f:close()
+    if not pixels or #pixels ~= w * h then return clearImage(widget) end
+    -- Copy into an owned grayscale buffer, row by row so the source
+    -- blitbuffer may have padded rows. No borrowed Lua string pointers.
+    local source
+    local ok, scaled = pcall(function()
+        local ffi = require("ffi")
+        source = BB.new(w, h, BB.TYPE_BB8)
+        for row = 0, h - 1 do
+            ffi.copy(source:getPixelP(0, row), pixels:sub(row * w + 1, (row + 1) * w), w)
+        end
+        return source:scale(widget.dimen.w, widget.dimen.h)
+    end)
+    if source and source ~= scaled then source:free() end
+    if not ok or not scaled then
+        local have_logger, logger = pcall(require, "logger")
+        if have_logger then logger.warn("Tablet reference render failed:", scaled) end
+        return clearImage(widget)
+    end
+    clearImage(widget)
+    widget.image, widget.frame_header = scaled, header
+    return true
+end
+function Blank:onGesture() return true end
+function Blank:onKeyPress() return true end
+function Blank:onKeyRelease() return true end
+function Blank:onKeyRepeat() return true end
+
+local function read(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local value = f:read("*l")
+    f:close()
+    return value
+end
+
+local function closeOverlay()
+    if overlay then
+        retired = token
+        os.remove(ack)
+        os.remove(frame_prefix .. token)
+        os.remove(frame_prefix .. token .. ".rendered")
+        os.remove(frame_prefix .. token .. ".rendered.pending")
+        clearImage(overlay)
+        UIManager:close(overlay, "full")
+        overlay, token = nil, nil
+    end
+    os.remove(ack)
+end
+
+local function write(path, value)
+    local f = io.open(path, "w")
+    if not f then return false end
+    local ok = f:write(value, "\n")
+    local closed = f:close()
+    return ok and closed
+end
+
+-- Tiny token-local acknowledgement, not a screenshot or growing log.
+-- Use the Kindle's monotonic uptime so host commit/load/paint times can
+-- be compared without assuming synchronized wall clocks.
+local function uptime()
+    return (read("/proc/uptime") or ""):match("^(%d+%.%d+)") or "-"
+end
+
+reportRender = function(widget, stage)
+    if not token or widget ~= overlay then return end
+    -- Diagnostics must never break the rendering surface.
+    pcall(function()
+        local now = uptime()
+        if stage == "loaded" then widget.loaded_at = now end
+        if stage == "painted" then widget.painted_at = now end
+        if stage == "drained" then widget.drained_at = now end
+        local status = string.format(
+            "mirror-render loaded=%s load_count=%d loaded_at=%s painted=%s paint_count=%d painted_at=%s drained=%s drained_at=%s mode=%s",
+            widget.loaded_serial or "-", widget.loaded_count or 0, widget.loaded_at or "-",
+            widget.painted_serial or "-", widget.painted_count or 0, widget.painted_at or "-",
+            widget.drained_serial or "-", widget.drained_at or "-", widget.refresh_mode or "none")
+        local path = frame_prefix .. token .. ".rendered"
+        local pending = path .. ".pending"
+        if write(pending, status) then
+            if not os.rename(pending, path) then os.remove(pending) end
+        else
+            os.remove(pending)
+        end
+    end)
+end
+
+local function update()
+    -- Uninstallation is also a request to restore the reader.
+    local installed = io.open(patch, "r")
+    if not installed then closeOverlay(); os.remove(ready); return false end
+    installed:close()
+    local value = read(request) or ""
+    local id, instance, expiry = value:match("^([0-9a-f]+) ([0-9a-f]+) (%d+)$")
+    local now = tonumber((read("/proc/uptime") or ""):match("^(%d+)%."))
+    expiry = tonumber(expiry)
+    if not id or #id ~= 32 or instance ~= generation or id == retired
+            or not now or not expiry or expiry <= now or expiry > now + 30 then
+        closeOverlay()
+    else
+        if overlay and not UIManager:isWidgetShown(overlay) then
+            -- Never reopen a modal that KOReader closed independently.
+            retired = token
+            os.remove(frame_prefix .. token)
+            os.remove(frame_prefix .. token .. ".rendered")
+            os.remove(frame_prefix .. token .. ".rendered.pending")
+            clearImage(overlay)
+            overlay, token = nil, nil
+            os.remove(ack)
+        elseif token ~= id or not overlay then
+            closeOverlay()
+            overlay = Blank:new{dimen = Geom:new{w = Screen:getWidth(), h = Screen:getHeight()}}
+            UIManager:show(overlay, "full")
+            token = id
+            if not write(ack, token) then closeOverlay(); os.remove(ready); return false end
+            reportRender(overlay, "ready")
+        else
+            local resized = overlay.dimen.w ~= Screen:getWidth() or overlay.dimen.h ~= Screen:getHeight()
+            if resized then
+                clearImage(overlay)
+                overlay.painted_serial = nil
+                overlay.drained_serial = nil
+                overlay.dimen = Geom:new{w = Screen:getWidth(), h = Screen:getHeight()}
+            end
+            local changed = loadFrame(overlay, token)
+            if resized or changed then
+                -- A full e-ink refresh flashes. Use the normal grayscale UI
+                -- waveform for reference images, retaining occasional full
+                -- refreshes and full clears on resize or Stop mirroring.
+                local mode = "full"
+                if not resized and overlay.image then
+                    overlay.mirror_updates = (overlay.mirror_updates or 0) + 1
+                    if overlay.mirror_updates < full_refresh_every then
+                        mode = "ui"
+                    else
+                        overlay.mirror_updates = 0
+                    end
+                else
+                    overlay.mirror_updates = 0
+                end
+                if overlay.image then
+                    overlay.loaded_serial = overlay.frame_header:sub(1, 32)
+                    overlay.loaded_count = (overlay.loaded_count or 0) + 1
+                    overlay.refresh_mode = mode
+                    reportRender(overlay, "loaded")
+                else
+                    overlay.loaded_serial = nil
+                    os.remove(frame_prefix .. token .. ".rendered")
+                    os.remove(frame_prefix .. token .. ".rendered.pending")
+                end
+                UIManager:setDirty(overlay, mode)
+                -- setDirty queues work. Drain the existing paint/refresh
+                -- queues now when supported, without changing the waveform.
+                -- Older KOReader versions still use the normal UI tick.
+                if type(UIManager.forceRePaint) == "function" and not overlay.force_failed then
+                    local ok, err = pcall(UIManager.forceRePaint, UIManager)
+                    if not ok then
+                        -- Retain the ordinary queued repaint on incompatible builds.
+                        overlay.force_failed = true
+                        local have_logger, logger = pcall(require, "logger")
+                        if have_logger then logger.warn("Tablet immediate repaint failed:", err) end
+                    elseif overlay.image and overlay.painted_serial == overlay.loaded_serial then
+                        overlay.drained_serial = overlay.loaded_serial
+                        reportRender(overlay, "drained")
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+local function tick()
+    local ok, keep_running = pcall(update)
+    if not ok or not keep_running then
+        -- Do not continue accepting requests after a protocol/UI error.
+        os.remove(ready)
+        closeOverlay()
+        return
+    end
+    UIManager:scheduleIn(overlay and active_poll_seconds or 1, tick)
+end
+
+-- A fresh random generation is required on EVERY KOReader startup. Even if
+-- deleting a stale request fails, that request cannot authorize this process.
+-- If randomness or readiness publication fails, remain in the ordinary UI.
+os.remove(ready)
+os.remove(request)
+os.remove(ack)
+local random = io.open("/dev/urandom", "rb")
+if not random then return end
+local bytes = random:read(16)
+random:close()
+if not bytes or #bytes ~= 16 then return end
+generation = bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+if not write(ready, generation) then return end
+UIManager:scheduleIn(1, tick)
+'''
+
+_COMMON = f'''set -eu
+patch={PATCH_PATH}
+request={REQUEST_PATH}
+ack={ACK_PATH}
+ready={READY_PATH}
+if [ ! -d /mnt/us/koreader ]; then
+    echo "KOReader installation not found." >&2; exit 1
+fi
+'''
+_INSTALL = _COMMON + '''mkdir -p "${patch%/*}"
+tmp=$(mktemp "${patch%/*}/.tablet-screen.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$tmp" <<'LUA'
+''' + LUA_SOURCE + '''LUA
+if [ -e "$patch" ] || [ -L "$patch" ]; then
+    if [ -f "$patch" ] && cmp -s "$tmp" "$patch"; then
+        echo "Screen patch already installed."; exit 0
+    fi
+    echo "A different patch already exists at $patch. Refusing to overwrite it." >&2
+    exit 1
+fi
+mv -f "$tmp" "$patch"
+echo "Screen patch installed."
+'''
+_REMOVE = _COMMON + '''rm -f "$patch" "$request" "$ready"
+echo "Screen patch removed (if present)."
+'''
+
+
+def change_screen_patch(kindle: KindleConfig, install: bool) -> str:
+    return _change_patch(kindle, install, _INSTALL, _REMOVE, "Screen")
+
+
+def _command(token: str, action: str) -> str:
+    # Tokens are generated locally, not supplied by the network or GUI.
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("Invalid screen session token")
+    header = f"set -eu\nrequest={REQUEST_PATH}\nack={ACK_PATH}\nready={READY_PATH}\ntoken={token}\n"
+    uptime = '''read -r uptime rest < /proc/uptime
+now=${uptime%%.*}
+case "$now" in ''|*[!0-9]*) exit 1;; esac
+'''
+    read_generation = '''generation=$(cat "$ready" 2>/dev/null) || {
+    echo "KOReader screen patch is not ready. Restart KOReader." >&2; exit 1;
+}
+case "$generation" in ''|*[!0-9a-f]*) exit 1;; esac
+[ "${#generation}" -eq 32 ] || exit 1
+'''
+    write = f'''
+tmp=$(mktemp "${{request}}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+printf '%s %s %s\\n' "$token" "$generation" "$((now + {LEASE_SECONDS}))" > "$tmp"
+mv -f "$tmp" "$request"
+'''
+    # Only when no overlay is active, remove abandoned files from previous
+    # sessions (including the randomized suffixes used by the first POC).
+    # Scope cleanup to our exact token-shaped filenames.
+    cleanup = f'''frame_prefix={FRAME_PREFIX}
+for stale in "$frame_prefix"*; do
+    suffix=${{stale#"$frame_prefix"}}
+    owner=${{suffix%%.*}}
+    case "$owner" in ''|*[!0-9a-f]*) continue;; esac
+    [ "${{#owner}}" -eq 32 ] || continue
+    case "$suffix" in "$owner"|"$owner.pending"|"$owner.rendered"|"$owner.rendered.pending"|"$owner".??????)
+        rm -f "$stale" || :
+        ;;
+    esac
+done
+'''
+    if action == "start":
+        return header + read_generation + uptime + '''if [ -s "$ack" ]; then
+    echo "Another KOReader screen session is active." >&2; exit 1
+fi
+''' + cleanup + write + '''for i in 1 2 3 4 5; do
+    [ "$(cat "$ack" 2>/dev/null || :)" = "$token" ] && exit 0
+    sleep 1
+done
+echo "KOReader screen patch did not acknowledge. Restart KOReader." >&2
+exit 1
+'''
+    if action == "renew":
+        return header + read_generation + uptime + '''[ "$(cat "$ack" 2>/dev/null || :)" = "$token" ] || exit 1
+read -r owner instance expiry < "$request"
+[ "$owner" = "$token" ] || exit 1
+[ "$instance" = "$generation" ] || exit 1
+[ "$expiry" -gt "$now" ] || exit 1
+''' + write + f'cat "{FRAME_PREFIX}$token.rendered" 2>/dev/null || :\n'
+    if action == "stop":
+        return header + f'rm -f "{FRAME_PREFIX}$token" "{FRAME_PREFIX}$token.pending" "{FRAME_PREFIX}$token.rendered" "{FRAME_PREFIX}$token.rendered.pending"\n' + '''if read -r owner instance expiry < "$request" 2>/dev/null && [ "$owner" = "$token" ]; then
+    rm -f "$request"
+fi
+for i in 1 2 3 4 5; do
+    [ "$(cat "$ack" 2>/dev/null || :)" != "$token" ] && exit 0
+    sleep 1
+done
+echo "KOReader has not acknowledged screen restoration." >&2
+exit 1
+'''
+    raise ValueError("Unknown screen command")
+
+
+def log_mirror_telemetry(output):
+    """Only known, bounded, printable status records from the Kindle."""
+    for line in output.splitlines():
+        if not re.fullmatch(rb"mirror-(?:commit|render) [a-z0-9_.= -]{1,400}", line):
+            continue
+        kind, fields = line.decode("ascii").split(" ", 1)
+        log.info("Mirror: Kindle %s %s", kind[7:], fields)
+
+
+class ScreenLease:
+    """Owned only by the desktop session controller; never by input workers."""
+    def __init__(self):
+        self.token = uuid.uuid4().hex
+
+    def _run(self, ssh, action):
+        transport = ssh.get_transport()
+        if transport is None:
+            raise RuntimeError("SSH transport is not connected")
+        with transport.open_session(timeout=COMMAND_TIMEOUT) as channel:
+            channel.settimeout(COMMAND_TIMEOUT)
+            channel.set_combine_stderr(True)
+            channel.exec_command(_command(self.token, action))
+            # Fixed commands produce only a short diagnostic. Poll for exit to
+            # bound the wait even if a server fails to deliver an exit status.
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            output = bytearray()
+            while True:
+                if channel.recv_ready():
+                    output.extend(channel.recv(4096))
+                if channel.exit_status_ready():
+                    while channel.recv_ready():
+                        output.extend(channel.recv(4096))
+                    if channel.recv_exit_status() != 0:
+                        raise RuntimeError(output.decode(errors="replace").strip() or
+                                           f"KOReader screen {action} failed")
+                    if action == "renew":
+                        log_mirror_telemetry(output)
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"KOReader screen {action} timed out")
+                time.sleep(0.05)
+
+    def start(self, ssh):
+        self._run(ssh, "start")
+
+    def renew(self, ssh):
+        self._run(ssh, "renew")
+
+    def stop(self, ssh):
+        self._run(ssh, "stop")
