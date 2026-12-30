@@ -13,10 +13,6 @@ calibration, a recording desktop backend, actual Lua executed with Lupa and
 mocked Quartz and Windows User32 event construction. No test captures the real desktop or posts
 native input. The real Kindle and Krita are a separate manual acceptance test.
 
-The old test modules and benchmark are preserved under `historical/` for
-migration/provenance; they depended on omitted TCP, native Kindle modes, old
-private interfaces or the not-yet-rebuilt GUI. See historical/README.md for
-the replacement coverage. They are not counted in the current test run.
 
 ## Safe CLI discovery against a loopback-only emulator
 
