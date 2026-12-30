@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Run checkout tests against the src package without installing the application."""
 
 import os
