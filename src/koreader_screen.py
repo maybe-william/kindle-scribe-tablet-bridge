@@ -7,7 +7,7 @@ import time
 import threading
 import uuid
 
-from .koreader_patch import _change_patch
+from .koreader_patch import _change_patch, _receive_source
 from .config import KindleConfig
 
 PATCH_PATH = "/mnt/us/koreader/patches/2-tablet-screen.lua"
@@ -293,9 +293,7 @@ _INSTALL = _COMMON + '''mkdir -p "${patch%/*}"
 tmp=$(mktemp "${patch%/*}/.tablet-screen.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cat > "$tmp" <<'LUA'
-''' + LUA_SOURCE + '''LUA
-if [ -e "$patch" ] || [ -L "$patch" ]; then
+''' + _receive_source(LUA_SOURCE) + '''if [ -e "$patch" ] || [ -L "$patch" ]; then
     if [ -f "$patch" ] && cmp -s "$tmp" "$patch"; then
         echo "Screen patch already installed."; exit 0
     fi
@@ -311,7 +309,7 @@ echo "Screen patch removed (if present)."
 
 
 def change_screen_patch(kindle: KindleConfig, install: bool) -> str:
-    return _change_patch(kindle, install, _INSTALL, _REMOVE, "Screen")
+    return _change_patch(kindle, install, _INSTALL, _REMOVE, "Screen", source=LUA_SOURCE)
 
 
 def _command(token: str, action: str) -> str:

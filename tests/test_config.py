@@ -36,6 +36,18 @@ class ConfigTests(unittest.TestCase):
             expected.kindle.password = expected.kindle.key_passphrase = ""
             self.assertEqual(load_config(p), expected)
 
+    def test_renamed_default_profile_preserves_old_preferences(self):
+        with tempfile.TemporaryDirectory() as t:
+            legacy = Path(t) / "old" / "config.json"
+            current = Path(t) / "new" / "config.json"
+            save_config(Config(KindleConfig(host="original")), legacy)
+            with patch("src.config.CONFIG_PATH", current), patch("src.config._LEGACY_CONFIG_PATH", legacy):
+                self.assertEqual(load_config(current).kindle.host, "original")
+                self.assertEqual(load_config(Path(t) / "unrelated.json"), Config())
+                save_config(Config(KindleConfig(host="updated")), current)
+                self.assertEqual(load_config(current).kindle.host, "updated")
+                self.assertEqual(load_config(legacy).kindle.host, "original")
+
     def test_bad_settings_are_rejected_without_overwriting_profile(self):
         invalid = [("pressure_curve", 0), ("pressure_curve", float("nan")),
                    ("pressure_floor", 1.1), ("kindle_max_x", False),

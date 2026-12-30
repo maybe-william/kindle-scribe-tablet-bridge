@@ -1,4 +1,4 @@
-# ScribeTabletBridge V0 headless tests
+# kindle-scribe-tablet-bridge V0 headless tests
 
 From the repository root in your virtual environment:
 
@@ -36,6 +36,30 @@ python3 -m src.main --config /tmp/scribe-stub-profile.json --host 127.0.0.1 \
 
 The ordinary CLI without --list-devices can inject desktop input and capture
 your screen. Use test_pipeline for a non-injecting end-to-end simulation.
+
+## Guided terminal setup (macOS)
+
+Run without arguments to exercise the planned permission and connection flow:
+
+```sh
+python3 -m src.main
+```
+
+The wizard requests Accessibility and Screen Recording before the initial SSH
+connection, collects host/port/user and the password or optional private key,
+inspects both KOReader patch files without taking over the screen, and offers
+to display/install missing Lua sources. It refuses to overwrite conflicts.
+After installing, restart KOReader and re-enable SSH; only after a new check
+can the drawing session begin. Ctrl-C disconnects back to the login prompt;
+type :q to quit there. Connection preferences are saved after successful
+inspection, never the password or key passphrase.
+
+If permissions were denied, grant them in System Settings and restart the
+responsible terminal/app before rerunning. Local Network access is verified
+by SSH reachability rather than a fabricated permission preflight; ordinary
+Terminal command-line tools normally have local network access on macOS.
+
+Explicit argument-based commands below remain available.
 
 ## Manual hardware acceptance (macOS)
 

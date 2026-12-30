@@ -1,5 +1,6 @@
 """POC reference screen: geometry, atomic transport and independent controls."""
 import subprocess
+import shlex
 import tempfile
 import threading
 import time
@@ -97,10 +98,14 @@ class ReferenceProtocolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ack, path = root / "ack", root / ("frame-" + token)
+            # The shell command normally runs on Linux/Kindle, not the Mac.
+            uptime = root / "uptime"
+            uptime.write_text("1234.56 7890.12\n")
             def run(clear=False, payload=b""):
                 command = (frame_command(token, clear)
                            .replace(ACK_PATH, str(ack))
-                           .replace(FRAME_PREFIX, str(root / "frame-")))
+                           .replace(FRAME_PREFIX, str(root / "frame-"))
+                           .replace("/proc/uptime", shlex.quote(str(uptime))))
                 return subprocess.run(["sh", "-c", command], input=payload,
                                       capture_output=True, timeout=3)
             ack.write_text("b" * 32)
@@ -126,7 +131,7 @@ class ReferenceProtocolTests(unittest.TestCase):
             serial = b"c" * 32
             result = run(payload=serial + b" 0 2 2\nabcd")
             self.assertEqual(result.returncode, 0)
-            self.assertIn(b"mirror-commit serial=" + serial + b" uptime=", result.stdout)
+            self.assertIn(b"mirror-commit serial=" + serial + b" uptime=1234.56\n", result.stdout)
             self.assertIn(trace.read_bytes(), result.stdout)
             self.assertEqual(run(clear=True).returncode, 0)
             self.assertFalse(path.exists())

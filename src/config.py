@@ -11,7 +11,8 @@ import re
 import tempfile
 
 
-CONFIG_PATH = Path.home() / ".config" / "scribetabletbridge" / "config.json"
+CONFIG_PATH = Path.home() / ".config" / "kindle-scribe-tablet-bridge" / "config.json"
+_LEGACY_CONFIG_PATH = Path.home() / ".config" / "scribetabletbridge" / "config.json"
 
 
 @dataclass
@@ -114,11 +115,14 @@ def _decode_section(cls, value, *, excluded=()):
 
 def load_config(path: Path = CONFIG_PATH) -> Config:
     path = Path(path)
+    if path == CONFIG_PATH and not path.exists() and _LEGACY_CONFIG_PATH.exists():
+        # Read existing preferences once; future saves go to the new path.
+        path = _LEGACY_CONFIG_PATH
     if not path.exists():
         return Config()
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or set(data) - {"kindle", "tablet", "pen_device", "event_bits"}:
-        raise ValueError("Invalid ScribeTabletBridge configuration")
+        raise ValueError("Invalid kindle-scribe-tablet-bridge configuration")
     kindle = _decode_section(KindleConfig, data.get("kindle", {}),
                              excluded=("password", "key_passphrase"))
     tablet = _decode_section(TabletConfig, data.get("tablet", {}))

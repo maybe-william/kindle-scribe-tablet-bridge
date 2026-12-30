@@ -1,1 +1,1 @@
-"""ScribeTabletBridge application modules."""
+"""kindle-scribe-tablet-bridge application modules."""

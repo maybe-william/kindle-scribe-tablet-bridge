@@ -1,4 +1,4 @@
-"""Headless ScribeTabletBridge application; the GUI will reuse create_session."""
+"""Headless kindle-scribe-tablet-bridge application; the GUI will reuse create_session."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ from .config import CONFIG_PATH, load_config, save_config, validate_config
 from .connector import KindleConnector
 from .koreader_patch import change_rotation_patch
 from .koreader_screen import ScreenLease, RENEW_SECONDS, change_screen_patch
-from .macos_permissions import require_accessibility, require_screen_recording
+from .macos_permissions import MacPermissionError, require_accessibility, require_screen_recording
 from .pen_handler import TabletHandler
 from .reference_screen import FrameTransport, ReferenceScreen, capture_primary
 from .session import TabletSession
@@ -31,8 +31,16 @@ def make_backend():
 def check_permissions():
     if sys.platform != "darwin":
         raise RuntimeError("Native drawing requires macOS in V0")
-    require_accessibility()
-    require_screen_recording()
+    # Request/check both independently so the first denial does not hide
+    # the other required permission from the user.
+    missing = []
+    for require in (require_accessibility, require_screen_recording):
+        try:
+            require()
+        except MacPermissionError as exc:
+            missing.append(str(exc))
+    if missing:
+        raise MacPermissionError("\n\n".join(missing))
 
 
 def create_session(config, *, connector=None, backend_factory=make_backend,
@@ -60,7 +68,7 @@ def create_session(config, *, connector=None, backend_factory=make_backend,
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Use a KOReader Kindle Scribe as a mirrored pen tablet.")
+    p = argparse.ArgumentParser(description="Use a KOReader Kindle Scribe as a mirrored pen tablet. Run with no arguments for guided setup.")
     p.add_argument("--config", type=Path, default=CONFIG_PATH)
     p.add_argument("--host")
     p.add_argument("--port", type=int)
@@ -141,12 +149,17 @@ def run_drawing(config):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s: %(message)s")
     # Paramiko DEBUG output is much noisier than the pen/mirror diagnostics.
     logging.getLogger("paramiko").setLevel(logging.WARNING)
     try:
+        if not argv:
+            from .guided import run_guided
+            return run_guided(args.config, check_permissions=check_permissions,
+                              run_drawing=run_drawing)
         config = configured(args)
         if args.save_config:
             save_config(config, args.config)

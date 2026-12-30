@@ -205,7 +205,8 @@ class KindleConnector:
                 with self._lock:
                     self._channels.discard(channel)
 
-    def _query(self, command):
+    def query(self, command):
+        """Bounded controller-owned query for fixed, trusted remote commands."""
         with self._channel(command) as channel:
             deadline = time.monotonic() + COMMAND_TIMEOUT
             output = bytearray()
@@ -230,7 +231,7 @@ class KindleConnector:
 
     def detect_devices(self) -> dict[str, str]:
         devices = {}
-        for line in self._query(DEVICE_LIST_COMMAND).splitlines():
+        for line in self.query(DEVICE_LIST_COMMAND).splitlines():
             name, sep, detail = line.partition(":")
             if sep and re.fullmatch(r"event[0-9]+", name) and detail.strip():
                 devices[name] = detail.strip()
@@ -249,14 +250,14 @@ class KindleConnector:
         return matches[0]
 
     def read_device_caps(self, device):
-        return parse_capabilities(self._query(_capability_command(device)))
+        return parse_capabilities(self.query(_capability_command(device)))
 
     def discover_capabilities(self, device):
         return DeviceCapabilities.from_config(self.config.tablet, self.read_device_caps(device))
 
     def read_rotation(self) -> int:
         try:
-            value = self._query(ROTATION_READ_COMMAND).strip()
+            value = self.query(ROTATION_READ_COMMAND).strip()
         except RuntimeError as exc:
             raise RuntimeError("KOReader rotation publisher unavailable; install its patch and restart KOReader") from exc
         if value not in ("0", "90", "180", "270"):

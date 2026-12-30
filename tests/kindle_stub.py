@@ -145,10 +145,12 @@ class KindleStub:
     A scenario producer waits for subscription then sends bytes explicitly.
     Bind only to loopback, use an ephemeral host key, and never open a shell.
     """
-    def __init__(self, port=0, *, koreader_angle=None, screen_ready=True):
+    def __init__(self, port=0, *, koreader_angle=None, screen_ready=True, patches=None, max_exec_bytes=None):
         self.port = port
         self.koreader_angle = koreader_angle
         self.screen_ready = screen_ready
+        self.max_exec_bytes = max_exec_bytes
+        self._patches = dict(patches or {})
         self._screen_owner = None
         self._latest_frame = None
         self._frame_count = 0
@@ -235,6 +237,8 @@ class KindleStub:
                 return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
             def check_channel_exec_request(self, channel, command):
+                if stub.max_exec_bytes is not None and len(command) > stub.max_exec_bytes:
+                    return False
                 return stub._spawn(stub._execute, channel, command.decode('utf-8', 'replace'))
 
         transport = paramiko.Transport(client)
@@ -266,6 +270,42 @@ class KindleStub:
         """Model the remote screen's ownership and one published frame slot."""
         with self._lock:
             return self._screen_owner, self._latest_frame, self._frame_count, self._renewals
+
+    def _patch_command(self, channel, command):
+        # Two exact patch paths, fixed command vocabulary, no shell evaluation.
+        if command == "cat /tmp/koreader-tablet-screen-ready":
+            with self._lock:
+                return (b"d" * 32 + b"\n", 0) if self.screen_ready else (b"not ready", 1)
+        match = re.match(r"set -eu\npatch=(/mnt/us/koreader/patches/2-tablet-(?:rotation|screen)\.lua)\n", command)
+        if not match:
+            return None
+        path = match.group(1)
+        with self._lock:
+            if "printf 'present\\n'" in command:
+                if path not in self._patches:
+                    return b"missing\n", 0
+                return b"present\n" + self._patches[path].encode(), 0
+        if 'cat > "$tmp"\n' in command:
+            expected = re.search(r'wc -c < "\$tmp"\)" -eq ([0-9]+)', command)
+            if not expected:
+                return b"Missing upload size", 1
+            payload = bytearray()
+            while True:
+                chunk = channel.recv(32768)
+                if not chunk:
+                    break
+                payload.extend(chunk)
+                if len(payload) > 65536:
+                    return b"Patch upload too large", 1
+            if len(payload) != int(expected.group(1)):
+                return b"Incomplete patch upload", 1
+            source = payload.decode("utf-8")
+            with self._lock:
+                if path in self._patches and self._patches[path] != source:
+                    return b"Different patch already exists", 1
+                self._patches[path] = source
+                return b"Patch installed\n", 0
+        return b"Unsupported patch command", 127
 
     def _screen_command(self, channel, command):
         # Match the screen protocol's vocabulary; do not execute supplied shell.
@@ -345,9 +385,10 @@ class KindleStub:
         try:
             channel.settimeout(2)
             screen = self._screen_command(channel, command)
-            if screen is not None:
+            result = screen if screen is not None else self._patch_command(channel, command)
+            if result is not None:
                 stream = False
-                response, status = screen
+                response, status = result
             if stream:
                 with self._lock:
                     if self._stream is not None:

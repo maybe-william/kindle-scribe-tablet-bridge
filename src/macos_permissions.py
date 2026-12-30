@@ -104,7 +104,7 @@ def _require(preflight, request, name, instructions, *, prompt):
     raise MacPermissionError(
         f"macOS {name} permission is not granted to this running app.\n\n"
         f"{instructions}\n\n"
-        "If ScribeTabletBridge is already enabled, quit the app, remove its old "
+        "If kindle-scribe-tablet-bridge is already enabled, quit the app, remove its old "
         "permission entry, add the current .app bundle, and reopen it."
     )
 
@@ -114,7 +114,7 @@ def require_accessibility(*, prompt=True):
     preflight, request = _accessibility_functions()
     _require(preflight, request, "Accessibility",
              "In System Settings → Privacy & Security → Accessibility, "
-             "allow ScribeTabletBridge (or the terminal when running the CLI), "
+             "allow kindle-scribe-tablet-bridge (or the terminal when running the CLI), "
              "then restart the terminal or app and reconnect.",
              prompt=prompt)
 
@@ -124,6 +124,6 @@ def require_screen_recording(*, prompt=True):
     preflight, request = _screen_recording_functions()
     _require(preflight, request, "Screen Recording",
              "In System Settings → Privacy & Security → Screen & System Audio "
-             "Recording, allow ScribeTabletBridge, then restart the terminal or app and reconnect. "
+             "Recording, allow kindle-scribe-tablet-bridge, then restart the terminal or app and reconnect. "
              "macOS may require quitting and reopening the app first.",
              prompt=prompt)

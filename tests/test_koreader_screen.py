@@ -18,7 +18,8 @@ class ScreenPatchTests(unittest.TestCase):
                 _, flag, install_command, remove_command, name = change.call_args.args
                 self.assertEqual(flag, install)
                 self.assertEqual(name, 'Screen')
-                self.assertIn(screen.LUA_SOURCE, install_command)
+                self.assertNotIn(screen.LUA_SOURCE, install_command)
+                self.assertEqual(change.call_args.kwargs["source"], screen.LUA_SOURCE)
                 self.assertIn(screen.PATCH_PATH, remove_command)
                 self.assertNotIn('2-tablet-rotation.lua', remove_command)
 
@@ -28,25 +29,26 @@ class ScreenPatchTests(unittest.TestCase):
             ko = root / 'koreader'
             ko.mkdir()
             rotation = ko / 'patches' / '2-tablet-rotation.lua'
-            def run(command):
+            def run(command, payload=b""):
                 command = (command.replace(screen.PATCH_PATH, str(ko / 'patches/2-tablet-screen.lua'))
                            .replace('/mnt/us/koreader', str(ko))
                            .replace(screen.REQUEST_PATH, str(root / 'request'))
                            .replace(screen.ACK_PATH, str(root / 'ack'))
                            .replace(screen.READY_PATH, str(root / 'ready'))
                            .replace(screen.FRAME_PREFIX, str(root / 'frame-')))
-                return subprocess.run(['sh', '-c', command], capture_output=True, timeout=5)
-            self.assertEqual(run(screen._INSTALL).returncode, 0)
+                return subprocess.run(['sh', '-c', command], input=payload, capture_output=True, timeout=5)
+            payload = screen.LUA_SOURCE.encode("utf-8")
             installed = ko / 'patches/2-tablet-screen.lua'
-            self.assertEqual(installed.read_text(), screen.LUA_SOURCE
-                             .replace(screen.PATCH_PATH, str(installed))
-                             .replace(screen.REQUEST_PATH, str(root / 'request'))
-                             .replace(screen.ACK_PATH, str(root / 'ack'))
-                           .replace(screen.READY_PATH, str(root / 'ready'))
-                           .replace(screen.FRAME_PREFIX, str(root / 'frame-')))
-            self.assertEqual(run(screen._INSTALL).returncode, 0)
+            rejected = run(screen._INSTALL, payload[:-1])
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"Incomplete patch upload", rejected.stderr)
+            self.assertFalse(installed.exists())
+            self.assertEqual(list(installed.parent.iterdir()), [])
+            self.assertEqual(run(screen._INSTALL, payload).returncode, 0)
+            self.assertEqual(installed.read_bytes(), payload)
+            self.assertEqual(run(screen._INSTALL, payload).returncode, 0)
             installed.write_text('different')
-            self.assertNotEqual(run(screen._INSTALL).returncode, 0)
+            self.assertNotEqual(run(screen._INSTALL, payload).returncode, 0)
             self.assertEqual(installed.read_text(), 'different')
             rotation.write_text('rotation')
             (root / 'request').touch()
