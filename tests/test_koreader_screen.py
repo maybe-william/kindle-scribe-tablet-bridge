@@ -173,6 +173,10 @@ class ScreenPatchTests(unittest.TestCase):
             self.assertIn(f"loaded={20:032x} load_count=20", trace.read_text())
             self.assertIn(f"painted={20:032x} paint_count=20", trace.read_text())
             self.assertIn(f"drained={20:032x}", trace.read_text())
+            # The plain Lua stub lacks native FFI and must use the fallback.
+            self.assertIn("scale_path=generic", trace.read_text())
+            self.assertIn("scale_ms=0", trace.read_text())
+            self.assertIn("drain_ms=0", trace.read_text())
             tick()  # The same frame header must not repaint or flash.
             self.assertEqual(len(lua.globals().modes), 20)
             self.assertEqual(lua.globals().drains, 20)
@@ -210,7 +214,10 @@ class ScreenPatchTests(unittest.TestCase):
             self.assertFalse(Path(str(trace) + ".pending").exists())
 
     def test_standalone_lua_harness(self):
-        from lupa import LuaRuntime
+        try:
+            from lupa.luajit21 import LuaRuntime
+        except ImportError:
+            self.skipTest("LuaJIT 2.1 required for real FFI buffer tests")
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             redirected = root / "publisher.lua"
@@ -373,7 +380,8 @@ class ScreenPatchTests(unittest.TestCase):
     def test_mirror_telemetry_only_logs_bounded_status_lines(self):
         with self.assertLogs("src", level="INFO") as logs:
             screen.log_mirror_telemetry(b"mirror-commit serial=abc uptime=1000.25\n"
-                                        b"mirror-render loaded=abc painted=abc\n"
+                                        b"mirror-render loaded=abc painted=abc scale_path=nearest scale_ms=10\n"
+                                        + b"mirror-render " + b"a" * 601 + b"\n"
                                         b"unrelated output\n"
                                         b"mirror-render invalid=\x01\n")
         self.assertEqual(len(logs.output), 2)

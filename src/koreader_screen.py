@@ -36,30 +36,113 @@ local frame_prefix = "/tmp/koreader-tablet-screen-frame-"
 local full_refresh_every = 20 -- Limit ghosting without flashing on every frame.
 local active_poll_seconds = 0.25
 local overlay, token, generation, retired
-local reportRender
+local reportRender, uptime
 local Blank = Widget:extend{modal = true, covers_fullscreen = true}
 
+-- Wall-clock timings use the same monotonic Kindle clock as frame commits.
+-- /proc/uptime has centisecond precision; a zero means below that precision.
+local function clock()
+    local ok, value = pcall(uptime)
+    return ok and tonumber(value) or nil
+end
+
+local function millis(started)
+    local finished = clock()
+    if not started or not finished then return "-" end
+    return math.floor(math.max(0, finished - started) * 1000 + 0.5)
+end
+
 function Blank:paintTo(bb, x, y)
-    bb:paintRect(x, y, Screen:getWidth(), Screen:getHeight(), BB.COLOR_WHITE)
     if self.image then
+        local new_frame = self.loaded_serial and self.painted_serial ~= self.loaded_serial
+        local started = new_frame and clock()
+        -- The scaled, opaque image covers the entire widget. Do not paint
+        -- white first (an unnecessary full framebuffer write).
         bb:blitFrom(self.image, x, y, 0, 0, self.dimen.w, self.dimen.h)
-        if self.loaded_serial and self.painted_serial ~= self.loaded_serial then
+        if new_frame then
+            self.paint_ms = millis(started)
             self.painted_serial = self.loaded_serial
             self.painted_count = (self.painted_count or 0) + 1
             if reportRender then reportRender(self, "painted") end
         end
+    else
+        bb:paintRect(x, y, Screen:getWidth(), Screen:getHeight(), BB.COLOR_WHITE)
     end
 end
 
 local function clearImage(widget)
-    if widget.image then
+    local changed = widget.image ~= nil
+    if changed then
         widget.image:free()
         widget.image = nil
-        widget.frame_header = nil
-        return true
     end
-    widget.frame_header = nil
-    return false
+    widget.frame_header, widget.scale_plan = nil, nil
+    return changed
+end
+
+-- The source is already quantized to reference-image quality. Use exact
+-- nearest-neighbor sampling with cached column/row maps, a reusable BB8
+-- destination and a bulk native copy for repeated rows. No screen-sized Lua
+-- tables, temporary source BB or per-pixel BlitBuffer method dispatch.
+local function scaleNearest(widget, pixels, sw, sh)
+    local ffi = require("ffi")
+    local dw, dh = widget.dimen.w, widget.dimen.h
+    local started = clock()
+    local plan = widget.scale_plan
+    if not plan or plan.sw ~= sw or plan.sh ~= sh or plan.dw ~= dw or plan.dh ~= dh then
+        clearImage(widget)
+        plan = {sw=sw, sh=sh, dw=dw, dh=dh,
+                xs=ffi.new("int[?]", dw), ys=ffi.new("int[?]", dh)}
+        for x = 0, dw - 1 do plan.xs[x] = math.floor(x * sw / dw) end
+        for y = 0, dh - 1 do plan.ys[y] = math.floor(y * sh / dh) end
+        widget.image = assert(BB.new(dw, dh, BB.TYPE_BB8))
+        widget.scale_plan = plan
+    end
+    widget.prepare_ms = millis(started)
+    started = clock()
+    -- pixels stays owned by the caller throughout this synchronous function.
+    -- The pointer is never retained between frames. getPixelP honours the
+    -- destination pitch; only dw bytes are written per row.
+    local src = ffi.cast("const uint8_t *", pixels)
+    local previous, previous_y
+    local xs, ys = plan.xs, plan.ys
+    for y = 0, dh - 1 do
+        local sy = ys[y]
+        local dst = ffi.cast("uint8_t *", widget.image:getPixelP(0, y))
+        assert(dst ~= nil, "Missing destination row")
+        if sy == previous_y then
+            ffi.copy(dst, previous, dw)
+        else
+            local row = src + sy * sw
+            for x = 0, dw - 1 do dst[x] = row[xs[x]] end
+        end
+        previous, previous_y = dst, sy
+    end
+    widget.scale_ms = millis(started)
+end
+
+-- Preserve the former KOReader scaling path on builds whose BlitBuffer/FFI
+-- interface cannot support the fast path. Never leave a half-written image.
+local function scaleGeneric(widget, pixels, w, h)
+    local source
+    local ok, scaled = pcall(function()
+        local ffi = require("ffi")
+        local started = clock()
+        source = BB.new(w, h, BB.TYPE_BB8)
+        for row = 0, h - 1 do
+            ffi.copy(source:getPixelP(0, row), pixels:sub(row * w + 1, (row + 1) * w), w)
+        end
+        widget.prepare_ms = millis(started)
+        started = clock()
+        local result = source:scale(widget.dimen.w, widget.dimen.h)
+        widget.scale_ms = millis(started)
+        return result
+    end)
+    if source and source ~= scaled then source:free() end
+    if not ok or not scaled then return false, scaled end
+    clearImage(widget)
+    widget.image = scaled
+    return true
 end
 
 local function loadFrame(widget, id)
@@ -79,28 +162,39 @@ local function loadFrame(widget, id)
         f:close()
         return false
     end
+    local started = clock()
     local pixels = f:read(w * h + 1)
     f:close()
     if not pixels or #pixels ~= w * h then return clearImage(widget) end
-    -- Copy into an owned grayscale buffer, row by row so the source
-    -- blitbuffer may have padded rows. No borrowed Lua string pointers.
-    local source
-    local ok, scaled = pcall(function()
-        local ffi = require("ffi")
-        source = BB.new(w, h, BB.TYPE_BB8)
-        for row = 0, h - 1 do
-            ffi.copy(source:getPixelP(0, row), pixels:sub(row * w + 1, (row + 1) * w), w)
+    widget.read_ms = millis(started)
+    widget.prepare_ms, widget.scale_ms = nil, nil
+    widget.paint_ms, widget.drain_ms = nil, nil
+    local had_image = widget.image ~= nil
+    local ok, err
+    if not widget.fast_scale_failed then
+        ok, err = pcall(scaleNearest, widget, pixels, w, h)
+        if ok then
+            widget.scale_path = "nearest"
+        else
+            -- A failed fast path may have overwritten part of the image.
+            -- Free it before falling back; do not repeatedly probe a failing API.
+            clearImage(widget)
+            widget.fast_scale_failed = true
+            local have_logger, logger = pcall(require, "logger")
+            if have_logger then logger.warn("Tablet fast scaling unavailable:", err) end
         end
-        return source:scale(widget.dimen.w, widget.dimen.h)
-    end)
-    if source and source ~= scaled then source:free() end
-    if not ok or not scaled then
-        local have_logger, logger = pcall(require, "logger")
-        if have_logger then logger.warn("Tablet reference render failed:", scaled) end
-        return clearImage(widget)
     end
-    clearImage(widget)
-    widget.image, widget.frame_header = scaled, header
+    if not ok then
+        ok, err = scaleGeneric(widget, pixels, w, h)
+        widget.scale_path = "generic"
+    end
+    if not ok then
+        local have_logger, logger = pcall(require, "logger")
+        if have_logger then logger.warn("Tablet reference render failed:", err) end
+        return clearImage(widget) or had_image
+    end
+    widget.frame_header = header
+    widget.load_ms = millis(started)
     return true
 end
 function Blank:onGesture() return true end
@@ -141,7 +235,7 @@ end
 -- Tiny token-local acknowledgement, not a screenshot or growing log.
 -- Use the Kindle's monotonic uptime so host commit/load/paint times can
 -- be compared without assuming synchronized wall clocks.
-local function uptime()
+uptime = function()
     return (read("/proc/uptime") or ""):match("^(%d+%.%d+)") or "-"
 end
 
@@ -154,10 +248,12 @@ reportRender = function(widget, stage)
         if stage == "painted" then widget.painted_at = now end
         if stage == "drained" then widget.drained_at = now end
         local status = string.format(
-            "mirror-render loaded=%s load_count=%d loaded_at=%s painted=%s paint_count=%d painted_at=%s drained=%s drained_at=%s mode=%s",
+            "mirror-render loaded=%s load_count=%d loaded_at=%s painted=%s paint_count=%d painted_at=%s drained=%s drained_at=%s mode=%s scale_path=%s read_ms=%s prepare_ms=%s scale_ms=%s load_ms=%s paint_ms=%s drain_ms=%s",
             widget.loaded_serial or "-", widget.loaded_count or 0, widget.loaded_at or "-",
             widget.painted_serial or "-", widget.painted_count or 0, widget.painted_at or "-",
-            widget.drained_serial or "-", widget.drained_at or "-", widget.refresh_mode or "none")
+            widget.drained_serial or "-", widget.drained_at or "-", widget.refresh_mode or "none",
+            widget.scale_path or "-", widget.read_ms or "-", widget.prepare_ms or "-",
+            widget.scale_ms or "-", widget.load_ms or "-", widget.paint_ms or "-", widget.drain_ms or "-")
         local path = frame_prefix .. token .. ".rendered"
         local pending = path .. ".pending"
         if write(pending, status) then
@@ -236,6 +332,7 @@ local function update()
                 -- queues now when supported, without changing the waveform.
                 -- Older KOReader versions still use the normal UI tick.
                 if type(UIManager.forceRePaint) == "function" and not overlay.force_failed then
+                    local repaint_started = clock()
                     local ok, err = pcall(UIManager.forceRePaint, UIManager)
                     if not ok then
                         -- Retain the ordinary queued repaint on incompatible builds.
@@ -244,6 +341,7 @@ local function update()
                         if have_logger then logger.warn("Tablet immediate repaint failed:", err) end
                     elseif overlay.image and overlay.painted_serial == overlay.loaded_serial then
                         overlay.drained_serial = overlay.loaded_serial
+                        overlay.drain_ms = millis(repaint_started)
                         reportRender(overlay, "drained")
                     end
                 end
@@ -254,6 +352,7 @@ local function update()
 end
 
 local function tick()
+    local started = clock()
     local ok, keep_running = pcall(update)
     if not ok or not keep_running then
         -- Do not continue accepting requests after a protocol/UI error.
@@ -261,7 +360,14 @@ local function tick()
         closeOverlay()
         return
     end
-    UIManager:scheduleIn(overlay and active_poll_seconds or 1, tick)
+    -- Aim for a start-to-start cadence rather than adding a full poll
+    -- interval after scaling. Give KOReader's UI a yield even on overruns.
+    local elapsed = millis(started)
+    local delay = 1
+    if overlay then
+        delay = math.max(0.05, active_poll_seconds - (type(elapsed) == "number" and elapsed / 1000 or 0))
+    end
+    UIManager:scheduleIn(delay, tick)
 end
 
 -- A fresh random generation is required on EVERY KOReader startup. Even if
@@ -383,7 +489,7 @@ exit 1
 def log_mirror_telemetry(output):
     """Only known, bounded, printable status records from the Kindle."""
     for line in output.splitlines():
-        if not re.fullmatch(rb"mirror-(?:commit|render) [a-z0-9_.= -]{1,400}", line):
+        if not re.fullmatch(rb"mirror-(?:commit|render) [a-z0-9_.= -]{1,600}", line):
             continue
         kind, fields = line.decode("ascii").split(" ", 1)
         log.info("Mirror: Kindle %s %s", kind[7:], fields)
